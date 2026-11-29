@@ -1,0 +1,18 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller intermediate & output folders (standalone AppNetLimiter.exe at root is tracked)
+build/
+dist/
+dist_v2/
+
+# Local runtime / personal configuration
+limiter_config.json
+*.tmp
+*.log
+
+# Local test helper binary
+deskband/VerifyCom.exe
