@@ -334,6 +334,19 @@ namespace AppNetLimiterDeskBand
         private long _lastTickTimestamp = 0;
 
         // Persisted user display preferences
+        private static readonly DateTime UnixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        private volatile bool _adaptersDirty = true;
+        private long _adapterTimestamp;
+        private string _cachedMode;
+        private string _cachedLabel;
+        private NetworkInterface[] _cachedNics;
+        private readonly HashSet<string> _targetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        private void OnAddressChanged(object sender, EventArgs args)
+        {
+            _adaptersDirty = true;
+        }
+
         private string _adapterMode = "AUTO"; // "AUTO", "ALL", or specific NetworkInterface.Id
         private bool _uploadOnTop = true;
         private bool _showBytesUnit = false;
@@ -382,6 +395,17 @@ namespace AppNetLimiterDeskBand
         private int _foreignRightOverlap = 0;
 
         private Bitmap _backBuffer;
+        private readonly SolidBrush _activeBar = new SolidBrush(Color.FromArgb(16, 185, 129));
+        private readonly SolidBrush _idleBar = new SolidBrush(Color.FromArgb(71, 85, 105));
+        private readonly SolidBrush _ulLabelBrush = new SolidBrush(Color.FromArgb(167, 139, 250));
+        private readonly SolidBrush _dlLabelBrush = new SolidBrush(Color.FromArgb(56, 189, 248));
+        private readonly SolidBrush _activeText = new SolidBrush(Color.FromArgb(248, 250, 252));
+        private readonly SolidBrush _idleText = new SolidBrush(Color.FromArgb(203, 213, 225));
+        private readonly StringFormat _sfLeft = new StringFormat {
+            Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
+        private readonly StringFormat _sfRight = new StringFormat {
+            Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
+        private float _fullWidth, _arrowWidth, _lineHeight, _metricsDpi;
         private readonly Font _labelFont;
         private readonly Font _speedFont;
 
@@ -468,6 +492,8 @@ namespace AppNetLimiterDeskBand
             MouseDoubleClick += OnControlDoubleClick;
 
             // Seed initial NIC byte counters immediately so first timer tick produces clean delta
+            try { NetworkChange.NetworkAddressChanged += OnAddressChanged; }
+            catch (NetworkInformationException) { } // Timed refresh still works.
             SampleNetworkSpeeds(true);
 
             _timer = new Timer();
@@ -535,6 +561,7 @@ namespace AppNetLimiterDeskBand
 
         private void SaveSettings()
         {
+            string tmp = null;
             try
             {
                 string dir = GetDataDir();
@@ -547,10 +574,15 @@ namespace AppNetLimiterDeskBand
                 sb.AppendLine("upload_on_top=" + (_uploadOnTop ? "1" : "0"));
                 sb.AppendLine("show_bytes_unit=" + (_showBytesUnit ? "1" : "0"));
                 sb.AppendLine("fast_refresh=" + (_fastRefresh ? "1" : "0"));
-                File.WriteAllText(GetSettingsPath(), sb.ToString(), Encoding.UTF8);
+                string path = GetSettingsPath();
+                tmp = path + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
+                if (File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
             }
             catch
             {
+                try { if (tmp != null) File.Delete(tmp); } catch { }
             }
         }
 
@@ -756,13 +788,26 @@ namespace AppNetLimiterDeskBand
 
             try
             {
-                NetworkInterface[] allNics = NetworkInterface.GetAllNetworkInterfaces();
-                List<NetworkInterface> targets = SelectTargetInterfaces(allNics, out adapterLabel);
-                HashSet<string> targetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < targets.Count; i++)
+                if (_adaptersDirty || _cachedMode != _adapterMode ||
+                    nowTicks - _adapterTimestamp >= 10L * Stopwatch.Frequency)
                 {
-                    targetIds.Add(targets[i].Id);
+                    _adaptersDirty = false;
+                    NetworkInterface[] interfaces = NetworkInterface.GetAllNetworkInterfaces();
+                    List<NetworkInterface> targets = SelectTargetInterfaces(interfaces, out _cachedLabel);
+                    _cachedNics = Array.FindAll(interfaces, IsCandidateInterface);
+                    _targetIds.Clear();
+                    foreach (NetworkInterface target in targets)
+                        _targetIds.Add(target.Id);
+                    HashSet<string> current = new HashSet<string>();
+                    foreach (NetworkInterface nic in _cachedNics)
+                        current.Add(nic.Id);
+                    foreach (string id in new List<string>(_prevNicSamples.Keys))
+                        if (!current.Contains(id)) _prevNicSamples.Remove(id);
+                    _cachedMode = _adapterMode;
+                    _adapterTimestamp = nowTicks;
                 }
+                adapterLabel = _cachedLabel;
+                NetworkInterface[] allNics = _cachedNics;
 
                 // Update counters for all candidate interfaces so switching adapters has zero spike
                 if (allNics != null)
@@ -772,6 +817,8 @@ namespace AppNetLimiterDeskBand
                         NetworkInterface ni = allNics[i];
                         if (!IsCandidateInterface(ni))
                         {
+                            _adaptersDirty = true;
+                            _prevNicSamples.Remove(ni.Id);
                             continue;
                         }
                         try
@@ -783,7 +830,7 @@ namespace AppNetLimiterDeskBand
                             NicSample prev;
                             if (!seedOnly && _prevNicSamples.TryGetValue(ni.Id, out prev))
                             {
-                                if (targetIds.Contains(ni.Id) && sent >= prev.Sent && recv >= prev.Recv)
+                                if (_targetIds.Contains(ni.Id) && sent >= prev.Sent && recv >= prev.Recv)
                                 {
                                     deltaUl += (sent - prev.Sent);
                                     deltaDl += (recv - prev.Recv);
@@ -797,12 +844,16 @@ namespace AppNetLimiterDeskBand
                         }
                         catch
                         {
+                            _adaptersDirty = true;
+                            _prevNicSamples.Remove(ni.Id);
                         }
                     }
                 }
             }
             catch
             {
+                _adaptersDirty = true;
+                _prevNicSamples.Clear();
             }
 
             if (seedOnly)
@@ -885,13 +936,14 @@ namespace AppNetLimiterDeskBand
             }
         }
 
-        private static string GetWndClassName(IntPtr hWnd)
+        private static string GetWndClassName(IntPtr hWnd, StringBuilder sb = null)
         {
             if (hWnd == IntPtr.Zero)
             {
                 return "";
             }
-            StringBuilder sb = new StringBuilder(128);
+            if (sb == null) sb = new StringBuilder(128);
+            sb.Clear();
             int len = NativeMethods.GetClassName(hWnd, sb, sb.Capacity);
             return len > 0 ? sb.ToString() : "";
         }
@@ -980,6 +1032,7 @@ namespace AppNetLimiterDeskBand
                 List<RECT> allForeignWidgets = new List<RECT>();
                 HashSet<IntPtr> visited = new HashSet<IntPtr>();
 
+                StringBuilder title = new StringBuilder(512);
                 NativeMethods.EnumWindowsProc inspectWindow = delegate(IntPtr hWnd, IntPtr lParam)
                 {
                     if (hWnd == IntPtr.Zero || hWnd == Handle || visited.Contains(hWnd))
@@ -1000,8 +1053,8 @@ namespace AppNetLimiterDeskBand
                         return true;
                     }
 
-                    string windowClass = GetWndClassName(hWnd).ToLowerInvariant();
-                    StringBuilder title = new StringBuilder(512);
+                    string windowClass = GetWndClassName(hWnd, title).ToLowerInvariant();
+                    title.Clear();
                     if (windowClass.Contains("tooltip") || windowClass.Contains("ime") ||
                         GetWindowText(hWnd, title, title.Capacity) <= 0 ||
                         String.IsNullOrWhiteSpace(title.ToString()) ||
@@ -1154,7 +1207,11 @@ namespace AppNetLimiterDeskBand
 
         private void RebuildAdapterSubmenu()
         {
-            _adapterRootItem.DropDownItems.Clear();
+            ToolStripItemCollection items = _adapterRootItem.DropDownItems;
+            ToolStripItem[] oldItems = new ToolStripItem[items.Count];
+            items.CopyTo(oldItems, 0);
+            items.Clear();
+            foreach (ToolStripItem item in oldItems) item.Dispose();
 
             ToolStripMenuItem autoItem = new ToolStripMenuItem("自動偵測主要網卡 (" + _activeAdapterLabel + ")");
             autoItem.Checked = (_adapterMode == "AUTO");
@@ -1281,8 +1338,7 @@ namespace AppNetLimiterDeskBand
                         long unixMs;
                         if (parts.Length >= 2 && long.TryParse(parts[0], out unixMs))
                         {
-                            DateTime epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-                            long nowMs = (long)(DateTime.UtcNow - epoch).TotalMilliseconds;
+                            long nowMs = (long)(DateTime.UtcNow - UnixEpoch).TotalMilliseconds;
                             if (Math.Abs(nowMs - unixMs) <= 4500)
                             {
                                 appOnline = true;
@@ -1320,7 +1376,7 @@ namespace AppNetLimiterDeskBand
                 psi.FileName = targetPath;
                 psi.WorkingDirectory = Path.GetDirectoryName(targetPath);
                 psi.UseShellExecute = false;
-                Process.Start(psi);
+                using (Process p = Process.Start(psi)) { }
             }
             catch
             {
@@ -1370,27 +1426,27 @@ namespace AppNetLimiterDeskBand
                     g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
                     bool hasTraffic = (_ulBps > 512.0 || _dlBps > 512.0);
-                    Color barColor = hasTraffic
-                        ? Color.FromArgb(255, 16, 185, 129)   // Active emerald accent
-                        : Color.FromArgb(255, 71, 85, 105);   // Idle slate accent
-
                     float margin = Math.Max(4 * dpiScale, h / 6f);
-                    using (SolidBrush barBrush = new SolidBrush(barColor))
-                        g.FillRectangle(barBrush, 2 * dpiScale, margin, 3 * dpiScale, Math.Max(1, h - margin * 2));
+                    g.FillRectangle(hasTraffic ? _activeBar : _idleBar, 2 * dpiScale, margin,
+                                    3 * dpiScale, Math.Max(1, h - margin * 2));
 
                     float textLeft = 8 * dpiScale;
                     float availTextWidth = Math.Max(1, w - textLeft - 5 * dpiScale - _foreignRightOverlap);
                     float rowH = h / 2f;
-                    float full = Math.Max(g.MeasureString("↑ 上傳", _labelFont).Width,
-                                          g.MeasureString("↓ 下載", _labelFont).Width);
+                    if (_metricsDpi != g.DpiY)
+                    {
+                        _fullWidth = Math.Max(g.MeasureString("↑ 上傳", _labelFont).Width,
+                                              g.MeasureString("↓ 下載", _labelFont).Width);
+                        _arrowWidth = Math.Max(g.MeasureString("↑", _labelFont).Width,
+                                               g.MeasureString("↓", _labelFont).Width);
+                        _lineHeight = Math.Max(_labelFont.GetHeight(g), _speedFont.GetHeight(g)) + 2;
+                        _metricsDpi = g.DpiY;
+                    }
                     float speed = Math.Max(g.MeasureString(_ulText, _speedFont).Width,
                                            g.MeasureString(_dlText, _speedFont).Width);
-                    float arrow = Math.Max(g.MeasureString("↑", _labelFont).Width,
-                                           g.MeasureString("↓", _labelFont).Width);
-                    float line = Math.Max(_labelFont.GetHeight(g), _speedFont.GetHeight(g)) + 2;
-                    float scale = Math.Min(dpiScale, rowH / line);
-                    bool showFullLabel = (full + speed + 4) * scale <= availTextWidth;
-                    scale = Math.Min(scale, availTextWidth / ((showFullLabel ? full : arrow) + speed + 4));
+                    float scale = Math.Min(dpiScale, rowH / _lineHeight);
+                    bool showFullLabel = (_fullWidth + speed + 4) * scale <= availTextWidth;
+                    scale = Math.Min(scale, availTextWidth / ((showFullLabel ? _fullWidth : _arrowWidth) + speed + 4));
                     g.TranslateTransform(textLeft, 0);
                     g.ScaleTransform(scale, scale);
                     availTextWidth /= scale;
@@ -1399,41 +1455,16 @@ namespace AppNetLimiterDeskBand
                     string ulPrefix = showFullLabel ? "↑ 上傳" : "↑";
                     string dlPrefix = showFullLabel ? "↓ 下載" : "↓";
 
-                    Color ulArrowColor = Color.FromArgb(255, 167, 139, 250); // Crisp violet for Upload
-                    Color dlArrowColor = Color.FromArgb(255, 56, 189, 248);  // Crisp cyan for Download
-                    Color activeValColor = Color.FromArgb(255, 248, 250, 252);
-                    Color idleValColor = Color.FromArgb(255, 203, 213, 225);
-
-                    Color ulValColor = _ulBps > 100.0 ? activeValColor : idleValColor;
-                    Color dlValColor = _dlBps > 100.0 ? activeValColor : idleValColor;
-
                     RectangleF topRow = new RectangleF(0, 1.0f, availTextWidth, rowH - 1.0f);
                     RectangleF botRow = new RectangleF(0, rowH, availTextWidth, rowH - 1.0f);
 
                     RectangleF ulRow = _uploadOnTop ? topRow : botRow;
                     RectangleF dlRow = _uploadOnTop ? botRow : topRow;
 
-                    using (SolidBrush ulLabelBrush = new SolidBrush(ulArrowColor))
-                    using (SolidBrush dlLabelBrush = new SolidBrush(dlArrowColor))
-                    using (SolidBrush ulTxtBrush = new SolidBrush(ulValColor))
-                    using (SolidBrush dlTxtBrush = new SolidBrush(dlValColor))
-                    using (StringFormat sfLeft = new StringFormat())
-                    using (StringFormat sfRight = new StringFormat())
-                    {
-                        sfLeft.Alignment = StringAlignment.Near;
-                        sfLeft.LineAlignment = StringAlignment.Center;
-                        sfLeft.FormatFlags = StringFormatFlags.NoWrap;
-
-                        sfRight.Alignment = StringAlignment.Far;
-                        sfRight.LineAlignment = StringAlignment.Center;
-                        sfRight.FormatFlags = StringFormatFlags.NoWrap;
-
-                        g.DrawString(ulPrefix, _labelFont, ulLabelBrush, ulRow, sfLeft);
-                        g.DrawString(_ulText, _speedFont, ulTxtBrush, ulRow, sfRight);
-
-                        g.DrawString(dlPrefix, _labelFont, dlLabelBrush, dlRow, sfLeft);
-                        g.DrawString(_dlText, _speedFont, dlTxtBrush, dlRow, sfRight);
-                    }
+                    g.DrawString(ulPrefix, _labelFont, _ulLabelBrush, ulRow, _sfLeft);
+                    g.DrawString(_ulText, _speedFont, _ulBps > 100 ? _activeText : _idleText, ulRow, _sfRight);
+                    g.DrawString(dlPrefix, _labelFont, _dlLabelBrush, dlRow, _sfLeft);
+                    g.DrawString(_dlText, _speedFont, _dlBps > 100 ? _activeText : _idleText, dlRow, _sfRight);
                 }
 
                 e.Graphics.CompositingMode = CompositingMode.SourceCopy;
@@ -1446,8 +1477,9 @@ namespace AppNetLimiterDeskBand
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
+            if (disposing && !IsDisposed)
             {
+                NetworkChange.NetworkAddressChanged -= OnAddressChanged;
                 RECT rect;
                 if (_originalWidth > 0 && _adjustedRebar != IntPtr.Zero &&
                     GetWndClassName(_adjustedRebar) == "ReBarWindow32" &&
@@ -1470,6 +1502,7 @@ namespace AppNetLimiterDeskBand
                 }
                 if (_menu != null)
                 {
+                    _liveSpeedHeaderItem.Font.Dispose();
                     _menu.Dispose();
                 }
                 if (_backBuffer != null)
@@ -1477,6 +1510,14 @@ namespace AppNetLimiterDeskBand
                     _backBuffer.Dispose();
                     _backBuffer = null;
                 }
+                _activeBar.Dispose();
+                _idleBar.Dispose();
+                _ulLabelBrush.Dispose();
+                _dlLabelBrush.Dispose();
+                _activeText.Dispose();
+                _idleText.Dispose();
+                _sfLeft.Dispose();
+                _sfRight.Dispose();
                 if (_labelFont != null)
                 {
                     _labelFont.Dispose();

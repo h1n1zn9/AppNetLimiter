@@ -108,7 +108,7 @@ class ConfigStore:
                 self.load_warning = f"無法讀取設定，已停止儲存：{exc}"
                 return
             try:
-                data = json.loads(raw)
+                data = json.loads(raw.decode("utf-8-sig"))
                 if not isinstance(data, dict):
                     raise ValueError("設定根節點必須為物件")
             except (ValueError, RecursionError) as exc:
@@ -180,9 +180,18 @@ class ConfigStore:
                 "rules": [dataclasses.asdict(r) for r in self._rules.values()],
             }
             tmp_path = self.config_path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, self.config_path)
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.config_path)
+            except Exception:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise
 
     def list_rules(self) -> List[AppRule]:
         with self._lock:
@@ -208,6 +217,8 @@ class ConfigStore:
             rule.display_name = key
         with self._lock:
             previous = self._rules.copy()
+            if original_key:
+                original_key = normalize_app_key(original_key)
             if original_key and original_key != key:
                 self._rules.pop(original_key, None)
             self._rules[key] = dataclasses.replace(rule)

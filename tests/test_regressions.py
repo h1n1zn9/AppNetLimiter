@@ -139,6 +139,7 @@ class RegressionTests(unittest.TestCase):
         modules = {"pydivert": driver, "pydivert.consts": NS(Flag=NS(SNIFF=1, RECV_ONLY=2), Layer=NS(FLOW=2))}
         with patch.dict(sys.modules, modules), patch.object(engine, "_prepare_stable_windivert_files"), \
              patch("limiter_engine.threading.Thread") as thread:
+            thread.return_value.is_alive.return_value = False
             self.assertFalse(engine.start())
             self.assertIn("offline", engine.last_error)
             ui = NS(engine=engine, store=ConfigStore(self.path))

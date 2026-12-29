@@ -38,6 +38,12 @@ from process_scanner import RunningAppInfo, list_running_applications
 FONT_FAMILY = "Microsoft JhengHei UI"
 
 
+def _update_label(widget, **options):
+    if getattr(widget, "_last_metrics", None) != options:
+        widget.configure(**options)
+        widget._last_metrics = options
+
+
 def format_limit_badge(kbps: float) -> str:
     if kbps <= 0:
         return "不限速"
@@ -148,8 +154,8 @@ class MiniOverlayWindow(ctk.CTkToplevel):
     def update_metrics(self, dl_bps: float, ul_bps: float, active_count: int, state: str) -> None:
         has_traffic = (dl_bps > 512.0 or ul_bps > 512.0)
         dot_color = "#10B981" if has_traffic else ("#F59E0B" if state == "paused" else "#38BDF8")
-        self.dot_label.configure(text_color=dot_color)
-        self.speed_label.configure(
+        _update_label(self.dot_label, text_color=dot_color)
+        _update_label(self.speed_label,
             text=f"↑ 上傳 {format_speed(ul_bps)}   ↓ 下載 {format_speed(dl_bps)}"
         )
 
@@ -228,7 +234,8 @@ class RuleEditorDialog(ctk.CTkToplevel):
             filter_row.pack(fill="x", padx=14, pady=(0, 6))
 
             self.search_var = tk.StringVar()
-            self.search_var.trace_add("write", lambda *_: self._render_app_picker())
+            self._search_after = None
+            self.search_var.trace_add("write", self._schedule_search)
             search_entry = ctk.CTkEntry(
                 filter_row,
                 textvariable=self.search_var,
@@ -474,6 +481,18 @@ class RuleEditorDialog(ctk.CTkToplevel):
         self._running_apps = list_running_applications(include_system=include_sys)
         self._render_app_picker()
 
+    def _schedule_search(self, *_):
+        if not self.winfo_exists():
+            return
+        if self._search_after is not None:
+            self.after_cancel(self._search_after)
+        self._search_after = self.after(120, self._run_search)
+
+    def _run_search(self):
+        self._search_after = None
+        if self.winfo_exists() and self.app_list_frame.winfo_exists():
+            self._render_app_picker()
+
     def _render_app_picker(self) -> None:
         for child in self.app_list_frame.winfo_children():
             child.destroy()
@@ -630,6 +649,10 @@ class AppNetLimiterGUI(ctk.CTk):
         self._reloading_tray = False
         self._tray_icon: Optional[pystray.Icon] = None
         self._last_tray_state = ""
+        self._ipc_tick = 0
+        self._apps_signature = None
+        self._last_title = None
+        self._last_tip = None
         self._overlay: Optional[MiniOverlayWindow] = None
 
         # Incremental widget references for smooth flicker-free updates
@@ -677,8 +700,8 @@ class AppNetLimiterGUI(ctk.CTk):
             self.after(100, self.hide_to_tray)
 
         # Periodic UI refresh loop (every 500ms) + tray action queue pump (every 100ms)
-        self.after(100, self._drain_ui_queue)
-        self.after(500, self._periodic_refresh)
+        self._after_queue = self.after(100, self._drain_ui_queue)
+        self._after_refresh = self.after(500, self._periodic_refresh)
         self.after(700, self._prompt_if_stale_deskband)
 
     def _build_layout(self) -> None:
@@ -953,6 +976,7 @@ class AppNetLimiterGUI(ctk.CTk):
         self.store.settings.close_to_tray = bool(self.close_to_tray_var.get())
         self.store.settings.show_speed_in_taskbar_title = bool(self.taskbar_speed_var.get())
         if not self.store.settings.show_speed_in_taskbar_title:
+            self._last_title = None
             self.title("AppNetLimiter 應用網路限速器")
         self._save_config_safe("偏好設定")
 
@@ -1080,8 +1104,13 @@ class AppNetLimiterGUI(ctk.CTk):
                 text_color="#F8FAFC" if rule.enabled else "#64748B",
             ).pack(anchor="w")
 
-            sub_text = rule.exe_path if rule.exe_path else "依執行檔名稱自動套用所有子程序"
-            if len(sub_text) > 34:
+            sub_text = rule.exe_path or "依執行檔名稱自動套用所有子程序"
+            if rule.match_full_path:
+                max_len = 27
+                if len(sub_text) > max_len:
+                    sub_text = "..." + sub_text[-(max_len - 3):]
+                sub_text = "[完整路徑] " + sub_text
+            elif len(sub_text) > 34:
                 sub_text = "..." + sub_text[-31:]
             ctk.CTkLabel(
                 name_col,
@@ -1191,17 +1220,28 @@ class AppNetLimiterGUI(ctk.CTk):
         existing_keys = {r.app_key for r in self.store.list_rules()}
         _, _, app_snaps = self.engine.stats.get_snapshot()
 
-        for child in self.live_scroll.winfo_children():
-            child.destroy()
-
-        shown = 0
+        rows = []
         for app in self._cached_running_apps:
-            if shown >= 15:
+            if len(rows) >= 15:
                 break
             snap = app_snaps.get(app.app_key)
             if app.connection_count == 0 and (snap is None or (snap.total_dl_bytes == 0 and snap.total_ul_bytes == 0)):
                 continue
 
+            dl = format_speed(snap.dl_bytes_per_sec if snap else 0.0)
+            ul = format_speed(snap.ul_bytes_per_sec if snap else 0.0)
+            rows.append((app, dl, ul))
+
+        signature = (bool(existing_keys), tuple(
+            (app.app_key, app.exe_name, app.exe_path, app.connection_count, dl, ul, app.app_key in existing_keys)
+            for app, dl, ul in rows
+        ))
+        if signature == self._apps_signature:
+            return
+        for child in self.live_scroll.winfo_children():
+            child.destroy()
+
+        for app, dl, ul in rows:
             row = ctk.CTkFrame(self.live_scroll, fg_color="#1E293B", corner_radius=6)
             row.pack(fill="x", padx=4, pady=2)
 
@@ -1214,11 +1254,9 @@ class AppNetLimiterGUI(ctk.CTk):
                 text_color="#F1F5F9",
             ).pack(side="left", padx=(10, 6), pady=4)
 
-            dl_rate = snap.dl_bytes_per_sec if snap else 0.0
-            ul_rate = snap.ul_bytes_per_sec if snap else 0.0
             ctk.CTkLabel(
                 row,
-                text=f"連線數: {app.connection_count}   |   ↓ {format_speed(dl_rate)}   ↑ {format_speed(ul_rate)}",
+                text=f"連線數: {app.connection_count}   |   ↓ {dl}   ↑ {ul}",
                 anchor="w",
                 font=ctk.CTkFont(family=FONT_FAMILY, size=11),
                 text_color="#94A3B8",
@@ -1243,9 +1281,8 @@ class AppNetLimiterGUI(ctk.CTk):
                     font=ctk.CTkFont(family=FONT_FAMILY, size=11),
                     command=lambda a=app: self._open_rule_dialog(prefill_app=a),
                 ).pack(side="right", padx=8, pady=3)
-            shown += 1
 
-        if shown == 0:
+        if not rows:
             ctk.CTkLabel(
                 self.live_scroll,
                 text="目前無偵測到活躍的外部網路連線程序，可點擊右上角「新增指定應用」選取任意程式。",
@@ -1253,10 +1290,14 @@ class AppNetLimiterGUI(ctk.CTk):
                 text_color="#64748B",
             ).pack(pady=16)
 
+        self._apps_signature = signature
+
     # ---------------- Periodic Live Refresh ----------------
 
     def _compute_engine_state(self) -> tuple[str, int]:
-        rules = self.store.list_rules()
+        return AppNetLimiterGUI._state_for_rules(self, self.store.list_rules())
+
+    def _state_for_rules(self, rules) -> tuple[str, int]:
         active_count = sum(1 for r in rules if r.has_active_constraint) if self.store.settings.global_enabled else 0
         if not self.engine.is_admin:
             return ("unprivileged", active_count)
@@ -1272,61 +1313,22 @@ class AppNetLimiterGUI(ctk.CTk):
         if self._quitting:
             return
 
+        self._refresh_metrics()
+        # Refresh active apps list every ~4 seconds
+        self._active_scan_counter += 1
+        if self._active_scan_counter >= 8:
+            self._active_scan_counter = 0
+            if self.state() != "withdrawn":
+                self._refresh_active_apps_panel()
+
+        self._after_refresh = self.after(500, self._periodic_refresh)
+
+    def _refresh_metrics(self):
         sys_dl, sys_ul, snaps = self.engine.stats.get_snapshot()
-        state, active_count = self._compute_engine_state()
-
-        # Update status badge
-        if state == "active":
-            self.status_badge.configure(
-                text=f"● 核心限速運作中（{active_count} 個指定應用受控）",
-                text_color="#10B981",
-            )
-        elif state == "idle":
-            self.status_badge.configure(
-                text="● 流量監控就緒（目前無啟用中的限速上限，零封包延遲）",
-                text_color="#38BDF8",
-            )
-        elif state == "driver_error":
-            action = "自動重試中" if self.engine.last_error.startswith("WinDivert NETWORK") else "點此重試"
-            self.status_badge.configure(text=f"● 驅動錯誤（{action}）{self.engine.last_error}", text_color="#F87171")
-        elif state == "paused":
-            self.status_badge.configure(
-                text="● 全域限速已暫停（所有應用以全速連線）",
-                text_color="#F59E0B",
-            )
-        else:
-            self.status_badge.configure(
-                text=f"● 預覽／設定模式（{self.engine.last_error or '需系統管理員權限啟用核心'}）",
-                text_color="#FBBF24",
-            )
-
-        # Update header totals
-        self.total_dl_label.configure(text=f"↓ 總下載  {format_speed(sys_dl)}")
-        self.total_ul_label.configure(text=f"↑ 總上傳  {format_speed(sys_ul)}")
-
-        # Update Taskbar Window Title
-        if self.store.settings.show_speed_in_taskbar_title:
-            self.title(
-                f"AppNetLimiter — ↑ {format_speed(sys_ul)} ↓ {format_speed(sys_dl)}"
-            )
-
-        # Update per-rule live speed rows
-        for app_key, widgets in list(self._rule_row_widgets.items()):
-            snap: Optional[AppTrafficSnapshot] = snaps.get(app_key)
-            if snap is None:
-                dl_bps, ul_bps, tot_dl, tot_ul, drops = 0.0, 0.0, 0, 0, 0
-            else:
-                dl_bps = snap.dl_bytes_per_sec
-                ul_bps = snap.ul_bytes_per_sec
-                tot_dl = snap.total_dl_bytes
-                tot_ul = snap.total_ul_bytes
-                drops = snap.dropped_packets
-
-            widgets["live_lbl"].configure(text=f"↓ {format_speed(dl_bps)}   ↑ {format_speed(ul_bps)}")
-            drop_suffix = f" · 節流 {drops}" if drops > 0 else ""
-            widgets["cum_lbl"].configure(
-                text=f"累計 ↓ {format_bytes(tot_dl)} / ↑ {format_bytes(tot_ul)}{drop_suffix}"
-            )
+        rules = self.store.list_rules()
+        state, active_count = self._state_for_rules(rules)
+        if self.state() != "withdrawn":
+            self._update_main_metrics(sys_dl, sys_ul, snaps, state, active_count)
 
         # Publish live telemetry for Windows 10 Taskbar DeskBand ('工具列(T)')
         publish_telemetry(
@@ -1335,7 +1337,7 @@ class AppNetLimiterGUI(ctk.CTk):
             global_enabled=self.store.settings.global_enabled,
             dl_str=format_speed(sys_dl),
             ul_str=format_speed(sys_ul),
-            rules=self.store.list_rules(),
+            rules=rules,
         )
 
         # Update Mini Taskbar Overlay if visible
@@ -1356,18 +1358,66 @@ class AppNetLimiterGUI(ctk.CTk):
                 f"啟用規則: {active_count} 個"
             )
             try:
-                self._tray_icon.title = tip[:120]
+                if tip[:120] != self._last_tip:
+                    self._tray_icon.title = tip[:120]
+                    self._last_tip = tip[:120]
             except Exception:
                 pass
 
-        # Refresh active apps list every ~4 seconds
-        self._active_scan_counter += 1
-        if self._active_scan_counter >= 8:
-            self._active_scan_counter = 0
-            if self.state() != "withdrawn":
-                self._refresh_active_apps_panel()
+    def _update_main_metrics(self, sys_dl, sys_ul, snaps, state, active_count):
+        # Update status badge
+        if state == "active":
+            _update_label(self.status_badge,
+                text=f"● 核心限速運作中（{active_count} 個指定應用受控）",
+                text_color="#10B981",
+            )
+        elif state == "idle":
+            _update_label(self.status_badge,
+                text="● 流量監控就緒（目前無啟用中的限速上限，零封包延遲）",
+                text_color="#38BDF8",
+            )
+        elif state == "driver_error":
+            action = "自動重試中" if self.engine.last_error.startswith("WinDivert NETWORK") else "點此重試"
+            _update_label(self.status_badge, text=f"● 驅動錯誤（{action}）{self.engine.last_error}", text_color="#F87171")
+        elif state == "paused":
+            _update_label(self.status_badge,
+                text="● 全域限速已暫停（所有應用以全速連線）",
+                text_color="#F59E0B",
+            )
+        else:
+            _update_label(self.status_badge,
+                text=f"● 預覽／設定模式（{self.engine.last_error or '需系統管理員權限啟用核心'}）",
+                text_color="#FBBF24",
+            )
 
-        self.after(500, self._periodic_refresh)
+        # Update header totals
+        _update_label(self.total_dl_label, text=f"↓ 總下載  {format_speed(sys_dl)}")
+        _update_label(self.total_ul_label, text=f"↑ 總上傳  {format_speed(sys_ul)}")
+
+        # Update Taskbar Window Title
+        if self.store.settings.show_speed_in_taskbar_title:
+            title = f"AppNetLimiter — ↑ {format_speed(sys_ul)} ↓ {format_speed(sys_dl)}"
+            if title != self._last_title:
+                self.title(title)
+                self._last_title = title
+
+        # Update per-rule live speed rows
+        for app_key, widgets in list(self._rule_row_widgets.items()):
+            snap: Optional[AppTrafficSnapshot] = snaps.get(app_key)
+            if snap is None:
+                dl_bps, ul_bps, tot_dl, tot_ul, drops = 0.0, 0.0, 0, 0, 0
+            else:
+                dl_bps = snap.dl_bytes_per_sec
+                ul_bps = snap.ul_bytes_per_sec
+                tot_dl = snap.total_dl_bytes
+                tot_ul = snap.total_ul_bytes
+                drops = snap.dropped_packets
+
+            _update_label(widgets["live_lbl"], text=f"↓ {format_speed(dl_bps)}   ↑ {format_speed(ul_bps)}")
+            drop_suffix = f" · 節流 {drops}" if drops > 0 else ""
+            _update_label(widgets["cum_lbl"],
+                text=f"累計 ↓ {format_bytes(tot_dl)} / ↑ {format_bytes(tot_ul)}{drop_suffix}"
+            )
 
     # ---------------- Mini Overlay & System Tray Integration ----------------
 
@@ -1408,7 +1458,8 @@ class AppNetLimiterGUI(ctk.CTk):
                     self.restore_from_tray()
             except Exception:
                 pass
-        ipc_cmd = self._deskband_poller.poll_command()
+        self._ipc_tick = (self._ipc_tick + 1) % 3
+        ipc_cmd = self._deskband_poller.poll_command() if self._ipc_tick == 0 else None
         if ipc_cmd == "SHOW":
             self.restore_from_tray()
         elif ipc_cmd == "TOGGLE_GLOBAL":
@@ -1422,7 +1473,9 @@ class AppNetLimiterGUI(ctk.CTk):
                 fn()
             except Exception:
                 pass
-        self.after(100, self._drain_ui_queue)
+            if self._quitting:
+                return
+        self._after_queue = self.after(100, self._drain_ui_queue)
 
     def _build_tray_menu(self) -> pystray.Menu:
         items = [
@@ -1493,6 +1546,7 @@ class AppNetLimiterGUI(ctk.CTk):
             return
         state, _ = self._compute_engine_state()
         self._last_tray_state = state
+        self._last_tip = None
         img = create_app_image(64, state=state)
         self._tray_icon = pystray.Icon(
             "AppNetLimiter",
@@ -1536,6 +1590,7 @@ class AppNetLimiterGUI(ctk.CTk):
         self.state("normal")
         self.lift()
         self.focus_force()
+        self._refresh_metrics()
         self._refresh_active_apps_panel()
 
     def _reload_explorer_and_tray(self) -> None:
@@ -1615,6 +1670,14 @@ class AppNetLimiterGUI(ctk.CTk):
         if self._quitting:
             return
         self._quitting = True
+        for timer in (self._after_queue, self._after_refresh):
+            if timer is not None:
+                try:
+                    self.after_cancel(timer)
+                except tk.TclError:
+                    pass
+        self._after_queue = None
+        self._after_refresh = None
         clear_telemetry()
         try:
             if self._overlay is not None and self._overlay.winfo_exists():

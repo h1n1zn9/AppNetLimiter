@@ -188,22 +188,32 @@ def format_bytes(num_bytes: int) -> str:
 
 def extract_proto_and_local_port(packet) -> Tuple[int, int]:
     """Ultra-fast extraction of (protocol, local_port) from a pydivert Packet."""
+    _, proto, port = _extract_proto_port_family(packet)
+    return proto, port
+
+
+def _extract_proto_port_family(packet) -> Tuple[int, int, int]:
     raw = packet._raw
+    if not raw:
+        return 0, 0, 0
+    ver = raw[0] >> 4
+    family = socket.AF_INET6 if ver == 6 else socket.AF_INET
     raw_len = len(raw)
     is_outbound = packet._direction == 0  # Direction.OUTBOUND == 0
 
     if raw_len >= 24:
-        ver = raw[0] >> 4
         if ver == 4:
             ihl = (raw[0] & 0x0F) * 4
+            if ihl < 20 or raw_len < ihl + 4:
+                return family, 0, 0
             proto = raw[9]
             frag = ((raw[6] & 0x1F) << 8) | raw[7]
-            if proto in (6, 17) and frag == 0 and raw_len >= ihl + 4:
+            if proto in (6, 17) and frag == 0:
                 if is_outbound:
                     port = (raw[ihl] << 8) | raw[ihl + 1]
                 else:
                     port = (raw[ihl + 2] << 8) | raw[ihl + 3]
-                return (proto, port)
+                return family, proto, port
         elif ver == 6 and raw_len >= 44:
             proto = raw[6]
             if proto in (6, 17):
@@ -211,14 +221,16 @@ def extract_proto_and_local_port(packet) -> Tuple[int, int]:
                     port = (raw[40] << 8) | raw[41]
                 else:
                     port = (raw[42] << 8) | raw[43]
-                return (proto, port)
+                return family, proto, port
 
+    if family != socket.AF_INET6 or raw_len < 44:
+        return family, 0, 0
     # Fallback for IPv6 extension headers
     proto_val = packet.protocol[0]
     if proto_val not in (6, 17):
-        return (0, 0)
+        return family, 0, 0
     port_val = packet.src_port if is_outbound else packet.dst_port
-    return (int(proto_val), int(port_val or 0))
+    return family, int(proto_val), int(port_val or 0)
 
 
 @dataclass
@@ -243,6 +255,12 @@ class TrafficStatsTracker:
         self._samples = collections.defaultdict(lambda: collections.deque(maxlen=self.BUCKETS_PER_SECOND))
         self._totals = collections.defaultdict(lambda: [0, 0, 0])
         self._sys_samples = collections.deque(maxlen=self.BUCKETS_PER_SECOND)
+        self._fallback_rates = None
+
+    def set_fallback_rates(self, dl_bps, ul_bps, now=None):
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            self._fallback_rates = (dl_bps, ul_bps, ts + 2.5)
 
     @staticmethod
     def _add(buckets, tick, dl, ul):
@@ -285,7 +303,10 @@ class TrafficStatsTracker:
             return float(dl), float(ul)
 
         with self._lock:
-            sys_dl, sys_ul = rates(self._sys_samples)
+            if self._fallback_rates and ts < self._fallback_rates[2]:
+                sys_dl, sys_ul, _ = self._fallback_rates
+            else:
+                sys_dl, sys_ul = rates(self._sys_samples)
             result = {
                 key: AppTrafficSnapshot(key, *rates(self._samples.get(key, ())), *tot)
                 for key, tot in self._totals.items()
@@ -345,6 +366,7 @@ class VirtualTimePacer:
         if self._worker is not None:
             self._worker.join(timeout=1.5)
             self._worker = None
+        pending.sort(key=lambda item: item[:2])
         for _, _, pkt, app_key, byte_len, is_inbound in pending:
             try:
                 self._send_cb(pkt, app_key, byte_len, is_inbound)
@@ -584,7 +606,9 @@ class NetworkLimiterEngine:
         self._driver_active = False
 
         for t in self._threads:
-            t.join()
+            t.join(timeout=3.0)
+            if t.is_alive():
+                logger.warning("Thread still running after 3s: %s", t.name)
         self._threads.clear()
         self._driver_active = False
 
@@ -625,6 +649,7 @@ class NetworkLimiterEngine:
     def _socket_refresh_loop(self) -> None:
         self.mapper.refresh_from_system()
         prev_nic_counters: Dict[str, Tuple[int, int]] = {}
+        sample_ts = None
         prev_ts = time.monotonic()
         ticks = 0
 
@@ -656,16 +681,17 @@ class NetworkLimiterEngine:
                             if cnt.bytes_recv >= prev[0] and cnt.bytes_sent >= prev[1]:
                                 delta_dl += cnt.bytes_recv - prev[0]
                                 delta_ul += cnt.bytes_sent - prev[1]
-                        prev_nic_counters[name] = (cnt.bytes_recv, cnt.bytes_sent)
-
-                    if delta_dl > 0:
-                        self.stats.record_packet("", delta_dl, is_inbound=True, now=now)
-                    if delta_ul > 0:
-                        self.stats.record_packet("", delta_ul, is_inbound=False, now=now)
+                    prev_nic_counters = {name: (cnt.bytes_recv, cnt.bytes_sent)
+                                         for name, cnt in io_map.items()}
+                    if sample_ts is not None and now > sample_ts:
+                        elapsed = now - sample_ts
+                        self.stats.set_fallback_rates(delta_dl / elapsed, delta_ul / elapsed, now)
+                    sample_ts = now
                 except Exception:
                     pass
             else:
                 prev_nic_counters.clear()
+                sample_ts = None
 
             ticks += 1
             if ticks >= 4 or (now - prev_ts) >= 2.0:
@@ -804,8 +830,8 @@ class NetworkLimiterEngine:
                 break
             byte_len = len(pkt._raw)
             is_inbound = pkt._direction == 1
-            proto, lport = extract_proto_and_local_port(pkt)
-            app_key, _ = self.mapper.lookup(proto, lport, socket.AF_INET6 if pkt._raw[0] >> 4 == 6 else socket.AF_INET) if lport else ("", "")
+            family, proto, lport = _extract_proto_port_family(pkt)
+            app_key, _ = self.mapper.lookup(proto, lport, family) if lport else ("", "")
             self.stats.record_packet(app_key, byte_len, is_inbound)
 
     def _run_shaping_recv_loop(self, w) -> None:
@@ -818,8 +844,8 @@ class NetworkLimiterEngine:
 
             byte_len = len(pkt._raw)
             is_inbound = pkt._direction == 1
-            proto, lport = extract_proto_and_local_port(pkt)
-            app_key, exe_path = self.mapper.lookup(proto, lport, socket.AF_INET6 if pkt._raw[0] >> 4 == 6 else socket.AF_INET) if lport else ("", "")
+            family, proto, lport = _extract_proto_port_family(pkt)
+            app_key, exe_path = self.mapper.lookup(proto, lport, family) if lport else ("", "")
 
             rule = self._match_rule(app_key, exe_path) if app_key else None
             if rule is None:

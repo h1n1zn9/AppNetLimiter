@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import filecmp
 import glob
 import os
 import shutil
@@ -68,6 +69,13 @@ def _cleanup_old_dlls(target_dir: str) -> None:
             pass
 
 
+def _same_content(src, dst):
+    try:
+        return filecmp.cmp(src, dst, shallow=False)
+    except OSError:
+        return False
+
+
 def deploy_deskband_dll(src_dll: str) -> str:
     """Copy updated DeskBand DLL into %LOCALAPPDATA%\\AppNetLimiter\\DeskBand even if Explorer holds a lock."""
     dst_dll = get_deployed_deskband_dll()
@@ -77,18 +85,20 @@ def deploy_deskband_dll(src_dll: str) -> str:
     if os.path.normcase(os.path.abspath(src_dll)) == os.path.normcase(os.path.abspath(dst_dll)):
         return dst_dll
 
-    try:
-        shutil.copy2(src_dll, dst_dll)
-    except OSError:
-        # Explorer currently has dst_dll mapped; rename locked file in-place (allowed on NTFS) and write fresh copy
-        rotated = os.path.join(dst_dir, f"AppNetLimiterDeskBand.old.{int(time.time() * 1000)}.dll")
-        if os.path.exists(dst_dll):
-            os.replace(dst_dll, rotated)
-        shutil.copy2(src_dll, dst_dll)
+    if not _same_content(src_dll, dst_dll):
+        try:
+            shutil.copy2(src_dll, dst_dll)
+        except OSError:
+            # Explorer currently has dst_dll mapped; rename locked file in-place (allowed on NTFS) and write fresh copy
+            rotated = os.path.join(dst_dir, f"AppNetLimiterDeskBand.old.{int(time.time() * 1000)}.dll")
+            if os.path.exists(dst_dll):
+                os.replace(dst_dll, rotated)
+            shutil.copy2(src_dll, dst_dll)
 
     if os.path.isfile(src_dll + ".fullname"):
         try:
-            shutil.copy2(src_dll + ".fullname", dst_dll + ".fullname")
+            if not _same_content(src_dll + ".fullname", dst_dll + ".fullname"):
+                shutil.copy2(src_dll + ".fullname", dst_dll + ".fullname")
         except OSError:
             pass
 
@@ -126,6 +136,9 @@ def write_launcher_metadata() -> None:
         pass
 
 
+_telemetry_cache = {}
+
+
 def publish_telemetry(
     state: str,
     active_count: int,
@@ -152,25 +165,27 @@ def publish_telemetry(
     line1 = f"{now_ms}|{state}|{active_count}|{'1' if global_enabled else '0'}|{dl_str}|{ul_str}"
     payload = (line1 + "\n" + summary_line + "\n").encode("utf-8")
 
+    key = os.path.normcase(os.path.abspath(tel_path))
+    content = payload.partition(b"|")[2]
+    cached = _telemetry_cache.get(key)
+    if cached and cached[1] == content and 0 <= now_ms - cached[0] < 3000:
+        return
+    tmp = tel_path + ".tmp"
     try:
-        try:
-            with open(tel_path, "rb") as f:
-                stamp, _, content = f.read().partition(b"|")
-            # Explorer considers the GUI offline after 4.5 seconds.
-            if content == payload.partition(b"|")[2] and 0 <= now_ms - int(stamp) < 3000:
-                return
-        except (FileNotFoundError, ValueError):
-            pass
-        tmp = tel_path + ".tmp"
         with open(tmp, "wb") as f:
             f.write(payload)
         os.replace(tmp, tel_path)
+        _telemetry_cache[key] = (now_ms, content)
     except OSError:
-        pass
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def clear_telemetry() -> None:
     """Mark main GUI offline cleanly when application exits."""
+    _telemetry_cache.clear()
     tel_path = os.path.join(get_shared_ipc_dir(), "telemetry.txt")
     try:
         if os.path.exists(tel_path):
@@ -184,15 +199,20 @@ class DeskBandIpcPoller:
 
     def __init__(self) -> None:
         self._cmd_path = os.path.join(get_shared_ipc_dir(), "ipc_cmd.txt")
+        self._signature = None
         self._last_token = self._read_raw()
 
     def _read_raw(self) -> str:
         try:
-            if not os.path.isfile(self._cmd_path):
-                return ""
-            with open(self._cmd_path, "r", encoding="utf-8") as f:
-                return f.read().strip()
-        except OSError:
+            stat = os.stat(self._cmd_path)
+            signature = (stat.st_mtime_ns, stat.st_size)
+            if signature != self._signature:
+                with open(self._cmd_path, "r", encoding="utf-8") as f:
+                    self._raw = f.read().strip()
+                self._signature = signature
+            return self._raw
+        except (OSError, UnicodeError):
+            self._signature = None
             return ""
 
     def poll_command(self) -> Optional[str]:
@@ -391,7 +411,10 @@ def is_explorer_holding_stale_deskband() -> bool:
         except OSError:
             return True
 
-    dll_mtime = os.path.getmtime(dst_dll)
+    try:
+        dll_mtime = os.path.getmtime(dst_dll)
+    except OSError:
+        return False
     try:
         for proc in psutil.process_iter(["name", "create_time"]):
             if (proc.info.get("name") or "").lower() == "explorer.exe":
@@ -424,7 +447,11 @@ def restart_explorer_shell() -> bool:
         def explorers():
             for proc in psutil.process_iter(["name"]):
                 if (proc.info.get("name") or "").lower() == "explorer.exe":
-                    if _session_id(proc.pid) == session:
+                    try:
+                        proc_session = _session_id(proc.pid)
+                    except OSError:
+                        continue
+                    if proc_session == session:
                         yield proc
 
         old = list(explorers())

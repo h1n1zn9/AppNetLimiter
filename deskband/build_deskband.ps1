@@ -7,6 +7,10 @@ Set-Location -LiteralPath $PSScriptRoot
 
 if (!$KeyFile) {
     $KeyFile = Join-Path $PSScriptRoot "AppNetLimiterDeskBand.snk"
+    $localKey = Join-Path $PSScriptRoot "AppNetLimiterDeskBand.local.snk"
+    if (!(Test-Path -LiteralPath $KeyFile) -and (Test-Path -LiteralPath $localKey)) {
+        $KeyFile = $localKey
+    }
     # Never sign with the legacy key published in Git.
     if ((Test-Path $KeyFile) -and (Get-FileHash $KeyFile).Hash -eq "6FB07C6CC895459D721B538B82E958B723E982F7EF26E9DEA77CBED91A170626") {
         $KeyFile = Join-Path $PSScriptRoot "AppNetLimiterDeskBand.local.snk"

@@ -45,7 +45,7 @@ class PortProcessMapper:
     """Thread-safe mapping between local (protocol, port) and executable identity."""
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         # (family, proto_num, local_port) -> (pid, app_key, exe_path, updated_at)
         self._port_map: Dict[Tuple[int, int, int], Tuple[int, str, str, float]] = {}
         # pid -> (app_key, exe_path, expire_ts)
@@ -75,6 +75,9 @@ class PortProcessMapper:
             except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
                 exe_path = ""
         except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            with self._lock:
+                if self._pid_cache.get(pid) is cached:
+                    self._pid_cache[pid] = ("", "", now + 5.0)
             return ("", "")
 
         if app_key:
@@ -199,6 +202,7 @@ def list_running_applications(include_system: bool = False) -> List[RunningAppIn
 
     grouped: Dict[str, RunningAppInfo] = {}
     own_pid = os.getpid()
+    system32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "system32").lower() + "\\"
 
     for proc in psutil.process_iter(["pid", "name", "exe"]):
         try:
@@ -214,7 +218,7 @@ def list_running_applications(include_system: bool = False) -> List[RunningAppIn
             # Skip core Windows system32 background services unless include_system=True
             if not include_system and exe_path:
                 lower_path = exe_path.lower()
-                if lower_path.startswith("c:\\windows\\system32\\") and app_key not in (
+                if lower_path.startswith(system32) and app_key not in (
                     "curl.exe",
                     "powershell.exe",
                     "cmd.exe",
