@@ -12,6 +12,11 @@ from __future__ import annotations
 import collections
 import ctypes
 import heapq
+import hashlib
+import stat
+import subprocess
+import tempfile
+from win_handles import SECURITY_ATTRIBUTES, advapi32, descriptor, kernel32, shell32
 import logging
 import os
 import shutil
@@ -28,6 +33,104 @@ from config_store import AppRule, normalize_app_key
 from process_scanner import PortProcessMapper
 
 logger = logging.getLogger(__name__)
+
+def _check_path(path, directory=False):
+    info = os.lstat(path)
+    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise PermissionError(f"拒絕重新解析點：{path}")
+    if directory:
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError(path)
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise PermissionError(f"拒絕非一般檔案或硬連結：{path}")
+
+
+_LOCKED_ACL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)"
+
+
+def _protect(path):
+    # Reject pre-created user-owned objects before replacing any explicit ACEs.
+    size = ctypes.c_ulong()
+    advapi32.GetFileSecurityW(path, 1, None, 0, ctypes.byref(size))
+    buf = ctypes.create_string_buffer(size.value)
+    owner = ctypes.c_void_p()
+    defaulted = ctypes.c_int()
+    if not (advapi32.GetFileSecurityW(path, 1, buf, size, ctypes.byref(size))
+            and advapi32.GetSecurityDescriptorOwner(buf, ctypes.byref(owner), ctypes.byref(defaulted))
+            and any(advapi32.IsWellKnownSid(owner, sid) for sid in (22, 26))):
+        raise PermissionError(f"非 SYSTEM 或 Administrators 擁有：{path}")
+    with descriptor(_LOCKED_ACL) as sd:
+        if not advapi32.SetFileSecurityW(path, 0x80000004, sd):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def protected_directory(variable, leaf):
+    root = ctypes.create_unicode_buffer(260)
+    if shell32.SHGetFolderPathW(None, {"ProgramData": 35, "ProgramFiles": 38}[variable], None, 0, root):
+        raise PermissionError(variable)
+    path = root.value
+    _check_path(path, True)
+    system = ctypes.create_unicode_buffer(260)
+    if not 0 < kernel32.GetSystemDirectoryW(system, len(system)) < len(system):
+        raise PermissionError("System32")
+    for name in ("AppNetLimiter", leaf):
+        path = os.path.join(path, name)
+        # Assign the group owner atomically, even with a per-user default owner.
+        with descriptor("O:BA" + _LOCKED_ACL) as sd:
+            sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+            if not kernel32.CreateDirectoryW(path, ctypes.byref(sa)):
+                error = ctypes.get_last_error()
+                if error != 183:
+                    raise ctypes.WinError(error)
+        _check_path(path, True)
+        _protect(path)
+        result = subprocess.run(
+            [os.path.join(system.value, "icacls.exe"), path, "/inheritance:r", "/grant:r",
+             "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX"],
+            creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True)
+        if result.returncode:
+            raise PermissionError(f"無法鎖定 ACL：{path}")
+        _check_path(path, True)
+    return path
+
+
+def _sha256(path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def _set_staged_owner(path):
+    with descriptor("O:BA") as sd:
+        if not advapi32.SetFileSecurityW(path, 1, sd):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def install_verified(src, dst):
+    _check_path(src)
+    expected = _sha256(src)
+    try:
+        _check_path(dst)
+    except FileNotFoundError:
+        matches = False
+    else:
+        _protect(dst)
+        matches = _sha256(dst) == expected
+    if not matches:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(dst), delete=False) as tmp:
+            staged = tmp.name
+        try:
+            shutil.copyfile(src, staged)
+            if _sha256(staged) != expected:
+                raise PermissionError(f"SHA-256 驗證失敗：{staged}")
+            _set_staged_owner(staged)
+            os.replace(staged, dst)
+        finally:
+            if os.path.exists(staged):
+                os.unlink(staged)
+    _check_path(dst)
+    if _sha256(dst) != expected:
+        raise PermissionError(f"SHA-256 驗證失敗：{dst}")
+
 
 VIRTUAL_NIC_KEYWORDS = (
     "loopback",
@@ -487,33 +590,16 @@ class NetworkLimiterEngine:
 
     @staticmethod
     def _prepare_stable_windivert_files() -> None:
-        """In PyInstaller --onefile mode, stage WinDivert64.dll/.sys to %LOCALAPPDATA% so SCM never references ephemeral _MEI temp dirs."""
+        """Publish the driver path only after both protected files verify."""
         meipass = getattr(sys, "_MEIPASS", None)
         if not meipass:
             return
-        src_dir = os.path.join(meipass, "pydivert", "windivert_dll")
-        src_dll = os.path.join(src_dir, "WinDivert64.dll")
-        src_sys = os.path.join(src_dir, "WinDivert64.sys")
-        if not (os.path.isfile(src_dll) and os.path.isfile(src_sys)):
-            return
-
-        appdata = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-        dst_dir = os.path.join(appdata, "AppNetLimiter", "Driver")
-        os.makedirs(dst_dir, exist_ok=True)
-        dst_dll = os.path.join(dst_dir, "WinDivert64.dll")
-        dst_sys = os.path.join(dst_dir, "WinDivert64.sys")
-
-        for s, d in ((src_dll, dst_dll), (src_sys, dst_sys)):
-            try:
-                if not os.path.isfile(d) or os.path.getsize(s) != os.path.getsize(d):
-                    shutil.copy2(s, d)
-            except OSError:
-                pass
-
-        if os.path.isfile(dst_dll) and os.path.isfile(dst_sys):
-            import pydivert.windivert_dll as wd_dll
-
-            wd_dll.DLL_PATH = dst_dll
+        src = os.path.join(meipass, "pydivert", "windivert_dll")
+        dst = protected_directory("ProgramData", "Driver")
+        for name in ("WinDivert64.dll", "WinDivert64.sys"):
+            install_verified(os.path.join(src, name), os.path.join(dst, name))
+        import pydivert.windivert_dll as wd_dll
+        wd_dll.DLL_PATH = os.path.join(dst, "WinDivert64.dll")
 
     @classmethod
     def _shutdown_and_close_handle(cls, handle_obj) -> None:
@@ -599,7 +685,20 @@ class NetworkLimiterEngine:
                 if event not in (1, 2):  # FLOW_ESTABLISHED / FLOW_DELETED
                     continue
                 deleted = event == 2
+                remote = getattr(flow, "RemoteAddr", None)
+                addr = getattr(flow, "remote_addr", "") or getattr(flow, "dst_addr", "")
+                if remote is not None:
+                    addr = remote if isinstance(remote, str) else bytes(remote).hex()
+                port = getattr(flow, "RemotePort", 0) or getattr(flow, "remote_port", 0) or getattr(flow, "dst_port", 0)
+                for attr in ("remote", "dst"):
+                    try:
+                        addr = addr or getattr(pkt, attr + "_addr", "")
+                        port = port or getattr(pkt, attr + "_port", 0)
+                    except (AttributeError, ValueError, IndexError, TypeError):
+                        continue
                 self.mapper.register_flow_event(
+                    remote_addr=str(addr or ""),
+                    remote_port=int(port or 0),
                     protocol=int(flow.Protocol),
                     local_port=int(flow.LocalPort),
                     pid=int(flow.ProcessId),

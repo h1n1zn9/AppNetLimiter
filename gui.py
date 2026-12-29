@@ -7,6 +7,7 @@ import math
 import queue
 import sys
 import threading
+from win_handles import kernel32
 import tkinter as tk
 from tkinter import filedialog, messagebox
 from typing import Callable, Dict, List, Optional
@@ -594,7 +595,11 @@ class RuleEditorDialog(ctk.CTkToplevel):
             enabled=True if self._existing is None else self._existing.enabled,
             block_all=bool(self.block_var.get()),
         )
-        self._on_save(rule)
+        try:
+            self._on_save(rule)
+        except OSError as exc:
+            messagebox.showerror("規則儲存失敗", str(exc), parent=self)
+            return
         self.destroy()
 
 
@@ -622,6 +627,7 @@ class AppNetLimiterGUI(ctk.CTk):
         self._deskband_poller = DeskBandIpcPoller()
         self._ui_queue: "queue.SimpleQueue[Callable[[], None]]" = queue.SimpleQueue()
         self._quitting = False
+        self._reloading_tray = False
         self._tray_icon: Optional[pystray.Icon] = None
         self._last_tray_state = ""
         self._overlay: Optional[MiniOverlayWindow] = None
@@ -663,7 +669,7 @@ class AppNetLimiterGUI(ctk.CTk):
         self._refresh_active_apps_panel()
 
         if self.store.settings.show_mini_overlay:
-            self._set_overlay_visible(True)
+            self._set_overlay_visible(True, persist=False)
 
         self._start_system_tray()
 
@@ -934,17 +940,26 @@ class AppNetLimiterGUI(ctk.CTk):
 
     # ---------------- Rule & Settings Actions ----------------
 
+    def _save_config_safe(self, action_label: str) -> bool:
+        try:
+            self.store.save()
+            return True
+        except OSError as exc:
+            hint = "原設定檔讀取異常，已禁止覆寫。" if self.store._save_blocked else ""
+            messagebox.showerror(action_label, f"已暫時套用至本次執行，但無法寫入設定檔。{hint}{exc}", parent=self)
+            return False
+
     def _save_footer_settings(self) -> None:
         self.store.settings.close_to_tray = bool(self.close_to_tray_var.get())
         self.store.settings.show_speed_in_taskbar_title = bool(self.taskbar_speed_var.get())
         if not self.store.settings.show_speed_in_taskbar_title:
             self.title("AppNetLimiter 應用網路限速器")
-        self.store.save()
+        self._save_config_safe("偏好設定")
 
     def _on_toggle_global(self) -> None:
         self.store.settings.global_enabled = bool(self.global_switch_var.get())
-        self.store.save()
         self._sync_engine_rules()
+        self._save_config_safe("全域限速")
         self._update_tray_menu()
 
     def _open_rule_dialog(
@@ -960,20 +975,35 @@ class AppNetLimiterGUI(ctk.CTk):
         )
 
     def _handle_rule_saved(self, rule: AppRule, original_key=None) -> None:
-        self.store.upsert_rule(rule, original_key)
+        try:
+            self.store.upsert_rule(rule, original_key)
+        except OSError as exc:
+            raise OSError(f"無法寫入設定檔，已保留原規則。{exc}") from exc
         self._sync_engine_rules()
         self._rebuild_rules_list()
         self._refresh_active_apps_panel()
         self._update_tray_menu()
 
     def _toggle_single_rule(self, app_key: str, enabled: bool) -> None:
-        self.store.set_rule_enabled(app_key, enabled)
+        try:
+            self.store.set_rule_enabled(app_key, enabled)
+        except OSError as exc:
+            self._rebuild_rules_list()
+            self._update_tray_menu()
+            messagebox.showerror("規則未變更", f"已還原原規則，請檢查設定檔或先關閉全域限速。{exc}", parent=self)
+            return
         self._sync_engine_rules()
         self._rebuild_rules_list()
         self._update_tray_menu()
 
     def _delete_rule(self, app_key: str) -> None:
-        self.store.remove_rule(app_key)
+        try:
+            self.store.remove_rule(app_key)
+        except OSError as exc:
+            self._rebuild_rules_list()
+            self._update_tray_menu()
+            messagebox.showerror("規則未變更", f"已還原原規則，請檢查設定檔或先關閉全域限速。{exc}", parent=self)
+            return
         self._sync_engine_rules()
         self._rebuild_rules_list()
         self._refresh_active_apps_panel()
@@ -1345,9 +1375,10 @@ class AppNetLimiterGUI(ctk.CTk):
         visible = self._overlay is not None and self._overlay.winfo_exists()
         self._set_overlay_visible(not visible)
 
-    def _set_overlay_visible(self, visible: bool) -> None:
+    def _set_overlay_visible(self, visible: bool, persist=True) -> None:
         self.store.settings.show_mini_overlay = bool(visible)
-        self.store.save()
+        if persist:
+            self._save_config_safe("浮動視窗")
         if visible:
             if self._overlay is None or not self._overlay.winfo_exists():
                 self._overlay = MiniOverlayWindow(
@@ -1373,7 +1404,7 @@ class AppNetLimiterGUI(ctk.CTk):
             try:
                 import ctypes
 
-                if ctypes.windll.kernel32.WaitForSingleObject(self._wake_event_handle, 0) == 0:
+                if kernel32.WaitForSingleObject(self._wake_event_handle, 0) == 0:
                     self.restore_from_tray()
             except Exception:
                 pass
@@ -1458,6 +1489,8 @@ class AppNetLimiterGUI(ctk.CTk):
         self._on_toggle_global()
 
     def _start_system_tray(self) -> None:
+        if self._quitting:
+            return
         state, _ = self._compute_engine_state()
         self._last_tray_state = state
         img = create_app_image(64, state=state)
@@ -1478,6 +1511,8 @@ class AppNetLimiterGUI(ctk.CTk):
                 pass
 
     def _on_window_close_button(self) -> None:
+        if self._reloading_tray:
+            return
         if self.store.settings.close_to_tray and self._tray_icon is not None:
             self.hide_to_tray()
         else:
@@ -1504,14 +1539,31 @@ class AppNetLimiterGUI(ctk.CTk):
         self._refresh_active_apps_panel()
 
     def _reload_explorer_and_tray(self) -> None:
+        if self._quitting or self._reloading_tray:
+            return
+        self._reloading_tray = True
         if self._tray_icon is not None:
             try:
                 self._tray_icon.stop()
             except Exception:
                 pass
             self._tray_icon = None
-        restart_explorer_shell()
-        self.after(2000, self._start_system_tray)
+
+        def finish(ok):
+            self._reloading_tray = False
+            if self._quitting:
+                return
+            if not ok:
+                self.restore_from_tray()
+                messagebox.showwarning("工作列", "請手動重新啟動 explorer.exe。", parent=self)
+            self._start_system_tray()
+
+        def restart():
+            ok = restart_explorer_shell()
+            if not self._quitting:
+                self._enqueue_ui(lambda: self.after(2000, finish, ok))
+
+        threading.Thread(target=restart, daemon=True).start()
 
     def _prompt_if_stale_deskband(self) -> None:
         if self._quitting or not is_explorer_holding_stale_deskband():

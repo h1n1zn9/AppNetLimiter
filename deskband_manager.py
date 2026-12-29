@@ -15,13 +15,14 @@ from typing import List, Optional, Tuple
 import psutil
 
 from config_store import AppRule
-from limiter_engine import is_user_admin
+from limiter_engine import is_user_admin, protected_directory, install_verified
+from win_handles import kernel32
 
 DESKBAND_CLSID = "{9A4E8C62-5D31-4B8F-9E27-C1804F62B9D1}"
 DESKBAND_PROGID = "AppNetLimiter.DeskBand"
 DESKBAND_CLASS = "AppNetLimiterDeskBand.DeskBand"
 DESKBAND_DISPLAY_NAME = "AppNetLimiter"
-DESKBAND_VERSION = "2.1.0.0"
+DESKBAND_VERSION = "2.2.0.0"
 CATID_DESKBAND = "{00021492-0000-0000-C000-000000000046}"
 
 
@@ -45,7 +46,6 @@ def get_bundled_deskband_dll() -> str:
         candidates.append(os.path.join(exe_dir, "_internal", "deskband", "AppNetLimiterDeskBand.dll"))
     here = os.path.dirname(os.path.abspath(__file__))
     candidates.append(os.path.join(here, "deskband", "AppNetLimiterDeskBand.dll"))
-    candidates.append(os.path.join(get_shared_ipc_dir(), "DeskBand", "AppNetLimiterDeskBand.dll"))
     for p in candidates:
         if os.path.isfile(p):
             return p
@@ -82,18 +82,9 @@ def deploy_deskband_dll(src_dll: str) -> str:
     except OSError:
         # Explorer currently has dst_dll mapped; rename locked file in-place (allowed on NTFS) and write fresh copy
         rotated = os.path.join(dst_dir, f"AppNetLimiterDeskBand.old.{int(time.time() * 1000)}.dll")
-        try:
-            if os.path.exists(dst_dll):
-                os.replace(dst_dll, rotated)
-            shutil.copy2(src_dll, dst_dll)
-        except OSError:
-            alt_dll = os.path.join(dst_dir, f"AppNetLimiterDeskBand_{DESKBAND_VERSION}.dll")
-            try:
-                shutil.copy2(src_dll, alt_dll)
-                dst_dll = alt_dll
-            except OSError:
-                if not os.path.isfile(dst_dll):
-                    dst_dll = src_dll
+        if os.path.exists(dst_dll):
+            os.replace(dst_dll, rotated)
+        shutil.copy2(src_dll, dst_dll)
 
     if os.path.isfile(src_dll + ".fullname"):
         try:
@@ -114,17 +105,18 @@ def write_launcher_metadata() -> None:
         exe_single = os.path.join(root_dir, "AppNetLimiter.exe")
         exe_dist_single = os.path.join(root_dir, "dist", "AppNetLimiter.exe")
         exe_dist = os.path.join(root_dir, "dist", "AppNetLimiter", "AppNetLimiter.exe")
-        bat_candidate = os.path.join(root_dir, "啟動網路限速器.bat")
         if os.path.isfile(exe_single):
             launcher = exe_single
         elif os.path.isfile(exe_dist_single):
             launcher = exe_dist_single
-        elif os.path.isfile(bat_candidate):
-            launcher = bat_candidate
         elif os.path.isfile(exe_dist):
             launcher = exe_dist
         else:
-            launcher = os.path.abspath(sys.argv[0])
+            return
+
+    if (os.path.basename(launcher).lower() != "appnetlimiter.exe"
+            or launcher.startswith(("\\", "/")) or not os.path.isfile(launcher)):
+        return
 
     meta_file = os.path.join(ipc_dir, "launcher_path.txt")
     try:
@@ -231,7 +223,7 @@ def _get_assembly_full_name(dll_path: str) -> str:
     return f"AppNetLimiterDeskBand, Version={DESKBAND_VERSION}, Culture=neutral, PublicKeyToken=null"
 
 
-def _delete_reg_tree(hive, subkey: str) -> None:
+def _delete_reg_tree(hive, subkey: str) -> bool:
     try:
         with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY) as k:
             while True:
@@ -239,10 +231,14 @@ def _delete_reg_tree(hive, subkey: str) -> None:
                     child = winreg.EnumKey(k, 0)
                 except OSError:
                     break
-                _delete_reg_tree(hive, f"{subkey}\\{child}")
+                if not _delete_reg_tree(hive, f"{subkey}\\{child}"):
+                    return False
         winreg.DeleteKeyEx(hive, subkey, winreg.KEY_WOW64_64KEY, 0)
+    except FileNotFoundError:
+        return True
     except OSError:
-        pass
+        return False
+    return True
 
 
 def _write_deskband_keys(root_hive, dll_path: str, asm_full_name: str) -> None:
@@ -250,7 +246,7 @@ def _write_deskband_keys(root_hive, dll_path: str, asm_full_name: str) -> None:
     clsid_base = f"Software\\Classes\\CLSID\\{DESKBAND_CLSID}"
 
     # Remove stale version subkeys (e.g. 1.0.0.0 / 2.0.0.0) before writing current version
-    for old_ver in ("1.0.0.0", "2.0.0.0"):
+    for old_ver in ("1.0.0.0", "2.0.0.0", "2.1.0.0"):
         _delete_reg_tree(root_hive, f"{clsid_base}\\InprocServer32\\{old_ver}")
 
     with winreg.CreateKeyEx(root_hive, clsid_base, 0, winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY) as k:
@@ -299,6 +295,16 @@ def flush_explorer_deskband_cache() -> None:
             pass
 
 
+def machine_registration_needs_upgrade() -> bool:
+    """Repair an old machine CodeBase even if HKCU already has the new version."""
+    path = f"Software\\Classes\\CLSID\\{DESKBAND_CLSID}\\InprocServer32"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY):
+            return not is_deskband_registered(require_machine=True)
+    except OSError:
+        return False
+
+
 def is_deskband_registered(require_machine: bool = False) -> bool:
     """Check whether current-version AppNetLimiter DeskBand is registered."""
     cat_path = f"Software\\Classes\\CLSID\\{DESKBAND_CLSID}\\Implemented Categories\\{CATID_DESKBAND}"
@@ -309,8 +315,15 @@ def is_deskband_registered(require_machine: bool = False) -> bool:
         try:
             with winreg.OpenKey(hive, cat_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY):
                 pass
-            with winreg.OpenKey(hive, ver_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY):
-                return True
+            with winreg.OpenKey(hive, ver_path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as version:
+                base = os.environ.get("ProgramFiles" if hive == winreg.HKEY_LOCAL_MACHINE else "LOCALAPPDATA")
+                if not base:
+                    continue
+                expected = _file_url(os.path.join(base, "AppNetLimiter", "DeskBand", "AppNetLimiterDeskBand.dll"))
+                if winreg.QueryValueEx(version, "CodeBase")[0].lower() != expected.lower():
+                    continue
+            with winreg.OpenKey(hive, os.path.dirname(ver_path), 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as server:
+                return winreg.QueryValueEx(server, "CodeBase")[0].lower() == expected.lower()
         except OSError:
             continue
     return False
@@ -322,7 +335,10 @@ def register_deskband() -> Tuple[bool, str]:
     if not os.path.isfile(src_dll):
         return (False, f"找不到工具列元件檔案：{src_dll}")
 
-    dst_dll = deploy_deskband_dll(src_dll)
+    try:
+        dst_dll = deploy_deskband_dll(src_dll)
+    except OSError as exc:
+        return False, f"部署失敗：{exc}"
     asm_full_name = _get_assembly_full_name(src_dll)
     write_launcher_metadata()
 
@@ -330,9 +346,13 @@ def register_deskband() -> Tuple[bool, str]:
         _write_deskband_keys(winreg.HKEY_CURRENT_USER, dst_dll, asm_full_name)
         if is_user_admin():
             try:
-                _write_deskband_keys(winreg.HKEY_LOCAL_MACHINE, dst_dll, asm_full_name)
-            except OSError:
-                pass
+                folder = protected_directory("ProgramFiles", "DeskBand")
+                machine_dll = os.path.join(folder, "AppNetLimiterDeskBand.dll")
+                install_verified(src_dll, machine_dll)
+                _write_deskband_keys(winreg.HKEY_LOCAL_MACHINE, machine_dll, asm_full_name)
+            except OSError as exc:
+                flush_explorer_deskband_cache()
+                return True, f"僅註冊目前使用者，全機部署失敗：{exc}"
         flush_explorer_deskband_cache()
         return (True, "已成功註冊即時上下載網速工具列至 Windows 工作列「工具列(T)」選單！")
     except OSError as exc:
@@ -343,10 +363,16 @@ def unregister_deskband() -> Tuple[bool, str]:
     """Remove AppNetLimiter DeskBand registration from Windows Taskbar '工具列(T)' menu."""
     clsid_base = f"Software\\Classes\\CLSID\\{DESKBAND_CLSID}"
     progid_base = f"Software\\Classes\\{DESKBAND_PROGID}"
+    failed = set()
     for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-        _delete_reg_tree(hive, clsid_base)
-        _delete_reg_tree(hive, progid_base)
+        for key in (clsid_base, progid_base):
+            if _delete_reg_tree(hive, key) is False:
+                failed.add(hive)
     flush_explorer_deskband_cache()
+    if is_deskband_registered(require_machine=True) or winreg.HKEY_LOCAL_MACHINE in failed:
+        return False, "目前缺少系統管理員權限，無法移除全機工作列註冊（HKLM），請以系統管理員身分執行。"
+    if failed or is_deskband_registered():
+        return False, "目前使用者的工作列註冊尚未完全移除。"
     return (True, "已從 Windows 工作列「工具列(T)」選單移除網速工具列。")
 
 
@@ -383,26 +409,34 @@ def is_explorer_holding_stale_deskband() -> bool:
     return False
 
 
+def _session_id(pid):
+    session = ctypes.c_ulong()
+    if not kernel32.ProcessIdToSessionId(pid, ctypes.byref(session)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return session.value
+
+
 def restart_explorer_shell() -> bool:
-    """Gracefully restart explorer.exe so Windows Taskbar reloads the updated COM DeskBand DLL."""
-    if os.name != "nt":
-        return False
+    """Restart only the interactive shell in our session."""
     try:
-        subprocess.run(
-            ["taskkill", "/f", "/im", "explorer.exe"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            timeout=6,
-        )
-        # Wait up to 2.0s for Winlogon AutoRestartShell to respawn explorer.exe under normal user token
+        session = _session_id(os.getpid())
+
+        def explorers():
+            for proc in psutil.process_iter(["name"]):
+                if (proc.info.get("name") or "").lower() == "explorer.exe":
+                    if _session_id(proc.pid) == session:
+                        yield proc
+
+        old = list(explorers())
+        for proc in old:
+            proc.kill()
         for _ in range(10):
             time.sleep(0.2)
-            if any((p.info.get("name") or "").lower() == "explorer.exe" for p in psutil.process_iter(["name"])):
+            if any(proc not in old for proc in explorers()):
                 return True
-
-        explorer_exe = os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "explorer.exe")
-        ctypes.windll.shell32.ShellExecuteW(None, "open", explorer_exe, None, None, 1)
+        if is_user_admin():
+            return False
+        subprocess.Popen([os.path.join(os.environ["WINDIR"], "explorer.exe")])
         return True
-    except Exception:
+    except (OSError, psutil.Error, KeyError):
         return False

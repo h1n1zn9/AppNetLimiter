@@ -10,10 +10,12 @@ import subprocess
 import sys
 import time
 
+from win_handles import SECURITY_ATTRIBUTES, descriptor, kernel32, shell32
 from config_store import ConfigStore
 from deskband_manager import (
     clear_telemetry,
     is_deskband_registered,
+    machine_registration_needs_upgrade,
     register_deskband,
     restart_explorer_shell,
     unregister_deskband,
@@ -30,7 +32,7 @@ def set_taskbar_app_id() -> None:
     """Ensure Windows Taskbar groups and displays our custom .ico icon properly."""
     if os.name == "nt":
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+            shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
         except Exception:
             pass
 
@@ -54,28 +56,36 @@ def request_uac_elevation(extra_args: list[str] | None = None) -> bool:
 
     cwd = os.path.dirname(os.path.abspath(exe if getattr(sys, "frozen", False) else __file__))
     try:
-        ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, cwd, 1)
+        ret = shell32.ShellExecuteW(None, "runas", exe, params, cwd, 1)
         return int(ret) > 32
     except Exception:
         return False
 
 
-def acquire_single_instance_mutex():
-    """Prevent duplicate background tray instances; signal existing instance to restore window."""
-    if os.name != "nt":
-        return None, None
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    last_err = kernel32.GetLastError()
-    wake_event = kernel32.CreateEventW(None, False, False, WAKE_EVENT_NAME)
-    if not handle or last_err == 183:  # ERROR_ALREADY_EXISTS
-        if wake_event:
-            kernel32.SetEvent(wake_event)
-            kernel32.CloseHandle(wake_event)
-        if handle:
+def acquire_single_instance_mutex(signal_wake: bool = True):
+    sddl = "D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;0x00100002;;;AU)S:(ML;;NW;;;ME)"
+    with descriptor(sddl) as sd:
+        sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+        ctypes.set_last_error(0)
+        handle = kernel32.CreateMutexW(ctypes.byref(sa), False, MUTEX_NAME)
+        err = ctypes.get_last_error()
+        if not handle or err in (183, 5):
+            if handle:
+                kernel32.CloseHandle(handle)
+            if signal_wake:
+                event = kernel32.OpenEventW(0x0002, False, WAKE_EVENT_NAME)
+                if event:
+                    try:
+                        kernel32.SetEvent(event)
+                    finally:
+                        kernel32.CloseHandle(event)
+            return "ALREADY_RUNNING", None
+        event = kernel32.CreateEventW(ctypes.byref(sa), False, False, WAKE_EVENT_NAME)
+        if not event:
+            error = ctypes.get_last_error()
             kernel32.CloseHandle(handle)
-        return "ALREADY_RUNNING", None
-    return handle, wake_event
+            raise ctypes.WinError(error)
+        return handle, event
 
 
 def release_handles(mutex_handle, wake_event) -> None:
@@ -83,7 +93,7 @@ def release_handles(mutex_handle, wake_event) -> None:
         for h in (wake_event, mutex_handle):
             if h and h != "ALREADY_RUNNING":
                 try:
-                    ctypes.windll.kernel32.CloseHandle(h)
+                    kernel32.CloseHandle(h)
                 except Exception:
                     pass
 
@@ -126,8 +136,9 @@ def main() -> int:
 
     if args.register_deskband:
         ok, msg = register_deskband()
-        if ok and args.restart_explorer:
-            restart_explorer_shell()
+        if ok and args.restart_explorer and not restart_explorer_shell():
+            ok = False
+            msg += " 請手動重新啟動 explorer.exe。"
         if sys.stdout is not None:
             print(msg)
         return 0 if ok else 1
@@ -139,7 +150,7 @@ def main() -> int:
         return 0 if ok else 1
 
     for attempt in range(101 if args.handoff else 1):
-        mutex_handle, wake_event = acquire_single_instance_mutex()
+        mutex_handle, wake_event = acquire_single_instance_mutex(signal_wake=not args.handoff)
         if mutex_handle != "ALREADY_RUNNING":
             break
         if args.handoff:
@@ -149,7 +160,7 @@ def main() -> int:
 
     set_taskbar_app_id()
     write_launcher_metadata()
-    if not is_deskband_registered(require_machine=is_user_admin()):
+    if not is_deskband_registered() or (is_user_admin() and machine_registration_needs_upgrade()):
         register_deskband()
     store = ConfigStore()
 

@@ -1,5 +1,28 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param([string]$KeyFile = $env:DESKBAND_SNK_PATH)
+$ErrorActionPreference = "Stop"
+if ($KeyFile) {
+    $KeyFile = (Resolve-Path -LiteralPath $KeyFile).Path
+}
 Set-Location -LiteralPath $PSScriptRoot
+
+if (!$KeyFile) {
+    $KeyFile = Join-Path $PSScriptRoot "AppNetLimiterDeskBand.snk"
+    # Never sign with the legacy key published in Git.
+    if ((Test-Path $KeyFile) -and (Get-FileHash $KeyFile).Hash -eq "6FB07C6CC895459D721B538B82E958B723E982F7EF26E9DEA77CBED91A170626") {
+        $KeyFile = Join-Path $PSScriptRoot "AppNetLimiterDeskBand.local.snk"
+    }
+}
+if (!(Test-Path -LiteralPath $KeyFile)) {
+    Write-Warning "Generating local-only signing key. Never commit this file: $KeyFile"
+    $params = [System.Security.Cryptography.CspParameters]::new()
+    $params.KeyNumber = [System.Security.Cryptography.KeyNumber]::Signature
+    $params.Flags = [System.Security.Cryptography.CspProviderFlags]::CreateEphemeralKey
+    $rsa = [System.Security.Cryptography.RSACryptoServiceProvider]::new(1024, $params)
+    try {
+        $rsa.PersistKeyInCsp = $false
+        [IO.File]::WriteAllBytes($KeyFile, $rsa.ExportCspBlob($true))
+    } finally { $rsa.Dispose() }
+}
 
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) {
@@ -7,7 +30,7 @@ if (-not (Test-Path $csc)) {
 }
 
 & $csc /nologo /target:library /optimize+ `
-    /keyfile:AppNetLimiterDeskBand.snk `
+    "/keyfile:$KeyFile" `
     /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
     /out:AppNetLimiterDeskBand.dll AppNetLimiterDeskBand.cs
 if ($LASTEXITCODE -ne 0) {

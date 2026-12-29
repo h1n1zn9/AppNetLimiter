@@ -16,8 +16,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Real-Time Upload & Download Speed Toolbar (DeskBand) for Windows Taskbar")]
 [assembly: AssemblyCompany("AppNetLimiter")]
 [assembly: AssemblyProduct("AppNetLimiter")]
-[assembly: AssemblyVersion("2.1.0.0")]
-[assembly: AssemblyFileVersion("2.1.0.0")]
+[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyFileVersion("2.2.0.0")]
 [assembly: ComVisible(false)]
 
 namespace AppNetLimiterDeskBand
@@ -353,6 +353,31 @@ namespace AppNetLimiterDeskBand
         private string _lastTooltip = "";
 
         // Dynamic collision avoidance against third-party taskbar overlays (e.g. WirelessBattery next to '^')
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int capacity);
+
+        internal static int Pixels(int logical, float dpiScale)
+        {
+            return (int)Math.Ceiling(logical * dpiScale);
+        }
+
+        internal float DisplayScale()
+        {
+            try
+            {
+                uint dpi = GetDpiForWindow(Handle);
+                if (dpi > 0) return dpi / 96.0f;
+            }
+            catch (EntryPointNotFoundException) { }
+            using (Graphics g = CreateGraphics()) return g.DpiX / 96.0f;
+        }
+
+        private long _lastInspection;
+        private IntPtr _adjustedRebar;
+        private int _originalWidth;
         private bool _resolvingOverlap = false;
         private int _foreignRightOverlap = 0;
 
@@ -871,6 +896,14 @@ namespace AppNetLimiterDeskBand
             return len > 0 ? sb.ToString() : "";
         }
 
+        internal static int TargetWidth(int current, int original, int left, int notify, int widget)
+        {
+            if (widget == int.MaxValue)
+                return original > 0 ? Math.Max(current, notify - left - 2) : current;
+            int width = widget - left - 2;
+            return width >= 160 && (original > 0 || width < current) ? width : current;
+        }
+
         private void ResolveTaskbarWidgetOverlap()
         {
             if (_resolvingOverlap || !IsHandleCreated || !Visible)
@@ -878,6 +911,9 @@ namespace AppNetLimiterDeskBand
                 return;
             }
 
+            long now = Stopwatch.GetTimestamp();
+            if (_lastInspection != 0 && now - _lastInspection < Stopwatch.Frequency * 2.5) return;
+            _lastInspection = now;
             _resolvingOverlap = true;
             try
             {
@@ -964,6 +1000,14 @@ namespace AppNetLimiterDeskBand
                         return true;
                     }
 
+                    string windowClass = GetWndClassName(hWnd).ToLowerInvariant();
+                    StringBuilder title = new StringBuilder(512);
+                    if (windowClass.Contains("tooltip") || windowClass.Contains("ime") ||
+                        GetWindowText(hWnd, title, title.Capacity) <= 0 ||
+                        String.IsNullOrWhiteSpace(title.ToString()) ||
+                        title.ToString().IndexOf("AppNetLimiter", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+
                     // Skip nested sub-controls inside the same foreign widget window
                     IntPtr pHwnd = NativeMethods.GetParent(hWnd);
                     if (pHwnd != IntPtr.Zero && pHwnd != shellTrayHwnd && pHwnd != rebarHwnd)
@@ -995,7 +1039,8 @@ namespace AppNetLimiterDeskBand
                         return true;
                     }
 
-                    if (r.Left < trayRect.Left + 80 || r.Right > notifyRect.Left + 12)
+                    if (r.Left < trayRect.Left + 80 || Math.Abs(r.Right - notifyRect.Left) > 12 ||
+                        r.Top < trayRect.Top - 2 || r.Bottom > trayRect.Bottom + 2 || h < trayH / 2)
                     {
                         return true;
                     }
@@ -1026,22 +1071,19 @@ namespace AppNetLimiterDeskBand
                     }
                 }
 
-                if (minExternalLeft != int.MaxValue && rebarRect.Right > minExternalLeft - 2)
+                if (_adjustedRebar != rebarHwnd) _originalWidth = 0;
+                int current = rebarRect.Right - rebarRect.Left;
+                int target = TargetWidth(current, _originalWidth, rebarRect.Left, notifyRect.Left, minExternalLeft);
+                if (target != current && NativeMethods.SetWindowPos(rebarHwnd, IntPtr.Zero,
+                    0, 0, target, rebarRect.Bottom - rebarRect.Top,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE))
                 {
-                    int targetRebarWidth = (minExternalLeft - 2) - rebarRect.Left;
-                    int currentRebarWidth = rebarRect.Right - rebarRect.Left;
-                    if (targetRebarWidth >= 160 && targetRebarWidth < currentRebarWidth)
-                    {
-                        NativeMethods.SetWindowPos(
-                            rebarHwnd,
-                            IntPtr.Zero,
-                            0,
-                            0,
-                            targetRebarWidth,
-                            rebarRect.Bottom - rebarRect.Top,
-                            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
-                    }
+                    if (_originalWidth == 0) _originalWidth = current;
+                    _adjustedRebar = rebarHwnd;
+                    current = target;
                 }
+                if (minExternalLeft == int.MaxValue && current >= target)
+                    _originalWidth = 0;
 
                 // Step 2: Fallback right-side safe padding if a foreign widget still overlaps our control bounds
                 RECT myRect;
@@ -1202,6 +1244,16 @@ namespace AppNetLimiterDeskBand
             _peakDlBps = 0.0;
         }
 
+        internal static bool ValidLauncher(string path)
+        {
+            return !String.IsNullOrWhiteSpace(path) && Path.IsPathRooted(path) &&
+                !path.StartsWith(@"\\") && path.Length > 3 && path[1] == ':' &&
+                (path[2] == '\\' || path[2] == '/') &&
+                String.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) &&
+                String.Equals(Path.GetFileName(path), "AppNetLimiter.exe", StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(path);
+        }
+
         private static void OpenOrWakeMainApp()
         {
             try
@@ -1259,7 +1311,7 @@ namespace AppNetLimiterDeskBand
                     return;
                 }
                 string targetPath = File.ReadAllText(launcherMeta, Encoding.UTF8).Trim();
-                if (string.IsNullOrEmpty(targetPath) || !File.Exists(targetPath))
+                if (!ValidLauncher(targetPath))
                 {
                     return;
                 }
@@ -1267,7 +1319,7 @@ namespace AppNetLimiterDeskBand
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = targetPath;
                 psi.WorkingDirectory = Path.GetDirectoryName(targetPath);
-                psi.UseShellExecute = true;
+                psi.UseShellExecute = false;
                 Process.Start(psi);
             }
             catch
@@ -1309,6 +1361,7 @@ namespace AppNetLimiterDeskBand
                     _backBuffer = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
                 }
 
+                float dpiScale = DisplayScale();
                 using (Graphics g = Graphics.FromImage(_backBuffer))
                 {
                     // Opaque dark taskbar surface matching Windows 10 dark taskbar
@@ -1321,17 +1374,27 @@ namespace AppNetLimiterDeskBand
                         ? Color.FromArgb(255, 16, 185, 129)   // Active emerald accent
                         : Color.FromArgb(255, 71, 85, 105);   // Idle slate accent
 
-                    int barMarginY = Math.Max(4, h / 6);
+                    float margin = Math.Max(4 * dpiScale, h / 6f);
                     using (SolidBrush barBrush = new SolidBrush(barColor))
-                    {
-                        g.FillRectangle(barBrush, 2, barMarginY, 3, Math.Max(4, h - barMarginY * 2));
-                    }
+                        g.FillRectangle(barBrush, 2 * dpiScale, margin, 3 * dpiScale, Math.Max(1, h - margin * 2));
 
-                    int textLeft = 8;
-                    int rightPad = 5 + Math.Max(0, _foreignRightOverlap);
-                    int availTextWidth = Math.Max(10, w - textLeft - rightPad);
-                    float rowH = h / 2.0f;
-                    bool showFullLabel = (availTextWidth >= 128);
+                    float textLeft = 8 * dpiScale;
+                    float availTextWidth = Math.Max(1, w - textLeft - 5 * dpiScale - _foreignRightOverlap);
+                    float rowH = h / 2f;
+                    float full = Math.Max(g.MeasureString("↑ 上傳", _labelFont).Width,
+                                          g.MeasureString("↓ 下載", _labelFont).Width);
+                    float speed = Math.Max(g.MeasureString(_ulText, _speedFont).Width,
+                                           g.MeasureString(_dlText, _speedFont).Width);
+                    float arrow = Math.Max(g.MeasureString("↑", _labelFont).Width,
+                                           g.MeasureString("↓", _labelFont).Width);
+                    float line = Math.Max(_labelFont.GetHeight(g), _speedFont.GetHeight(g)) + 2;
+                    float scale = Math.Min(dpiScale, rowH / line);
+                    bool showFullLabel = (full + speed + 4) * scale <= availTextWidth;
+                    scale = Math.Min(scale, availTextWidth / ((showFullLabel ? full : arrow) + speed + 4));
+                    g.TranslateTransform(textLeft, 0);
+                    g.ScaleTransform(scale, scale);
+                    availTextWidth /= scale;
+                    rowH /= scale;
 
                     string ulPrefix = showFullLabel ? "↑ 上傳" : "↑";
                     string dlPrefix = showFullLabel ? "↓ 下載" : "↓";
@@ -1344,8 +1407,8 @@ namespace AppNetLimiterDeskBand
                     Color ulValColor = _ulBps > 100.0 ? activeValColor : idleValColor;
                     Color dlValColor = _dlBps > 100.0 ? activeValColor : idleValColor;
 
-                    RectangleF topRow = new RectangleF(textLeft, 1.0f, availTextWidth, rowH - 1.0f);
-                    RectangleF botRow = new RectangleF(textLeft, rowH, availTextWidth, rowH - 1.0f);
+                    RectangleF topRow = new RectangleF(0, 1.0f, availTextWidth, rowH - 1.0f);
+                    RectangleF botRow = new RectangleF(0, rowH, availTextWidth, rowH - 1.0f);
 
                     RectangleF ulRow = _uploadOnTop ? topRow : botRow;
                     RectangleF dlRow = _uploadOnTop ? botRow : topRow;
@@ -1385,6 +1448,17 @@ namespace AppNetLimiterDeskBand
         {
             if (disposing)
             {
+                RECT rect;
+                if (_originalWidth > 0 && _adjustedRebar != IntPtr.Zero &&
+                    GetWndClassName(_adjustedRebar) == "ReBarWindow32" &&
+                    NativeMethods.GetWindowRect(_adjustedRebar, out rect) &&
+                    rect.Right - rect.Left < _originalWidth)
+                {
+                    NativeMethods.SetWindowPos(_adjustedRebar, IntPtr.Zero, 0, 0,
+                        _originalWidth, rect.Bottom - rect.Top,
+                        NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
+                    _originalWidth = 0;
+                }
                 if (_timer != null)
                 {
                     _timer.Stop();
@@ -1513,10 +1587,12 @@ namespace AppNetLimiterDeskBand
         {
             try
             {
+                EnsureControl();
+                float dpiScale = _control.DisplayScale();
                 if ((pdbi.dwMask & DeskBandConstants.DBIM_MINSIZE) != 0)
                 {
-                    pdbi.ptMinSize.x = 136;
-                    pdbi.ptMinSize.y = 30;
+                    pdbi.ptMinSize.x = TaskbarSpeedControl.Pixels(136, dpiScale);
+                    pdbi.ptMinSize.y = TaskbarSpeedControl.Pixels(30, dpiScale);
                 }
 
                 if ((pdbi.dwMask & DeskBandConstants.DBIM_MAXSIZE) != 0)

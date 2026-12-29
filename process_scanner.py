@@ -50,6 +50,8 @@ class PortProcessMapper:
         self._port_map: Dict[Tuple[int, int, int], Tuple[int, str, str, float]] = {}
         # pid -> (app_key, exe_path, expire_ts)
         self._pid_cache: Dict[int, Tuple[str, str, float]] = {}
+        self._flows = {}
+        self._dual = {}
         self._last_full_scan = 0.0
 
     def resolve_pid(self, pid: int) -> Tuple[str, str]:
@@ -80,23 +82,37 @@ class PortProcessMapper:
                 self._pid_cache[pid] = (app_key, exe_path, now + 30.0)
         return (app_key, exe_path)
 
-    def register_flow_event(self, protocol: int, local_port: int, pid: Optional[int] = None, deleted: bool = False, family: int = socket.AF_INET) -> None:
+    def register_flow_event(self, protocol: int, local_port: int, pid: Optional[int] = None, deleted: bool = False, family: int = socket.AF_INET,
+                            remote_addr="", remote_port=0) -> None:
         """Update mapping immediately from WinDivert Layer.FLOW kernel notification."""
         if local_port <= 0:
             return
         key = (family, int(protocol), int(local_port))
         if not pid or pid < 0:
             return
-        if deleted:
-            with self._lock:
+        owner = (key, pid)
+        endpoint = (remote_addr, remote_port)
+        pending = (pid, "", "", time.monotonic())
+        with self._lock:
+            if deleted:
+                flows = self._flows.get(owner)
+                if flows:
+                    if endpoint in flows:
+                        flows[endpoint] -= 1
+                        if not flows[endpoint]:
+                            del flows[endpoint]
+                    if flows:
+                        return
+                    del self._flows[owner]
                 current = self._port_map.get(key)
                 if current and current[0] == pid:
                     del self._port_map[key]
-            return
-        # Invalidate the old owner immediately without holding the packet
-        # lookup lock across psutil calls. A later FLOW event takes priority.
-        pending = (pid, "", "", time.monotonic())
-        with self._lock:
+                return
+            flows = self._flows.setdefault(owner, {})
+            if remote_addr or remote_port:
+                flows[endpoint] = 1
+            else:
+                flows[endpoint] = flows.get(endpoint, 0) + 1
             self._port_map[key] = pending
         app_key, exe_path = self.resolve_pid(pid)
         with self._lock:
@@ -117,6 +133,7 @@ class PortProcessMapper:
         except (psutil.AccessDenied, OSError):
             return
 
+        dual = {}
         for c in conns:
             if not c.laddr or not c.pid:
                 continue
@@ -127,9 +144,15 @@ class PortProcessMapper:
             if proto == 0:
                 continue
             app_key, exe_path = self.resolve_pid(c.pid)
-            new_entries[(c.family, proto, lport)] = (c.pid, app_key, exe_path, now)
+            key = (c.family, proto, lport)
+            new_entries[key] = (c.pid, app_key, exe_path, now)
+            ip = getattr(c.laddr, "ip", None)
+            if c.family == socket.AF_INET6 and ip is not None and (ip in ("", "::") or ip.lower().startswith("::ffff:")):
+                dual[key] = new_entries[key]
+                new_entries.setdefault((socket.AF_INET, proto, lport), new_entries[key])
 
         with self._lock:
+            self._dual = dual
             # A FLOW update or deletion during the scan supersedes its snapshot.
             for key, entry in new_entries.items():
                 if self._port_map.get(key) is before.get(key):
@@ -138,7 +161,7 @@ class PortProcessMapper:
                     elif key in before and before[key][0] != entry[0]:
                         del self._port_map[key]
             cutoff = time.monotonic() - 20
-            self._port_map = {k: v for k, v in self._port_map.items() if v[3] > cutoff}
+            self._port_map = {k: v for k, v in self._port_map.items() if v[3] > cutoff or (k, v[0]) in self._flows}
             self._pid_cache = {
                 pid: val for pid, val in self._pid_cache.items() if val[2] > now
             }
@@ -149,9 +172,16 @@ class PortProcessMapper:
         with self._lock:
             key = (family, protocol, local_port)
             entry = self._port_map.get(key)
-            if entry and time.monotonic() - entry[3] >= 20:
+            if entry and (key, entry[0]) not in self._flows and time.monotonic() - entry[3] >= 20:
                 del self._port_map[key]
-                return ("", "")
+                entry = None
+            if entry is None and family == socket.AF_INET:
+                v6 = (socket.AF_INET6, protocol, local_port)
+                candidate = self._dual.get(v6)
+                if candidate and self._port_map.get(v6) is candidate and (
+                    (v6, candidate[0]) in self._flows or time.monotonic() - candidate[3] < 20
+                ):
+                    entry = candidate
             if entry is not None:
                 return (entry[1], entry[2])
         return ("", "")

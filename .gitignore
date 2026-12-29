@@ -16,3 +16,6 @@ limiter_config.json
 
 # Local test helper binary
 deskband/VerifyCom.exe
+
+*.snk
+deskband/*.snk

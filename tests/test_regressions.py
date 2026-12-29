@@ -37,6 +37,9 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual(mapper.lookup(6, 80)[0], "12")
             self.assertEqual(mapper.lookup(6, 80, socket.AF_INET6)[0], "13")
             clock.return_value = 21
+            self.assertEqual(mapper.lookup(6, 80)[0], "12")
+            mapper.register_flow_event(6, 80, 12, deleted=True)
+            mapper.register_flow_event(6, 80, 13, deleted=True, family=socket.AF_INET6)
             self.assertEqual(mapper.lookup(6, 80), ("", ""))
             with patch("process_scanner.psutil.net_connections", return_value=[]):
                 mapper.refresh_from_system()

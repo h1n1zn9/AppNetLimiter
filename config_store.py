@@ -194,32 +194,42 @@ class ConfigStore:
             r = self._rules.get(key)
             return dataclasses.replace(r) if r else None
 
+    def _save_rules(self, previous):
+        try:
+            self.save()
+        except OSError:
+            self._rules = previous
+            raise
+
     def upsert_rule(self, rule: AppRule, original_key: Optional[str] = None) -> AppRule:
         key = normalize_app_key(rule.app_key)
         rule.app_key = key
         if not rule.display_name:
             rule.display_name = key
         with self._lock:
+            previous = self._rules.copy()
             if original_key and original_key != key:
                 self._rules.pop(original_key, None)
             self._rules[key] = dataclasses.replace(rule)
-            self.save()
+            self._save_rules(previous)
             return dataclasses.replace(self._rules[key])
 
     def remove_rule(self, app_key: str) -> bool:
         key = normalize_app_key(app_key)
         with self._lock:
+            previous = self._rules.copy()
             if key in self._rules:
                 del self._rules[key]
-                self.save()
+                self._save_rules(previous)
                 return True
             return False
 
     def set_rule_enabled(self, app_key: str, enabled: bool) -> Optional[AppRule]:
         key = normalize_app_key(app_key)
         with self._lock:
+            previous = self._rules.copy()
             if key in self._rules:
-                self._rules[key].enabled = bool(enabled)
-                self.save()
+                self._rules[key] = dataclasses.replace(self._rules[key], enabled=bool(enabled))
+                self._save_rules(previous)
                 return dataclasses.replace(self._rules[key])
             return None
