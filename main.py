@@ -8,6 +8,7 @@ import ctypes
 import os
 import subprocess
 import sys
+import time
 
 from config_store import ConfigStore
 from deskband_manager import (
@@ -42,7 +43,7 @@ def request_uac_elevation(extra_args: list[str] | None = None) -> bool:
     if os.name != "nt":
         return False
 
-    args_list = list(extra_args or [])
+    args_list = [*(extra_args or []), "--handoff"]
     if getattr(sys, "frozen", False):
         exe = sys.executable
         params = subprocess.list2cmdline(args_list)
@@ -67,7 +68,7 @@ def acquire_single_instance_mutex():
     handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
     last_err = kernel32.GetLastError()
     wake_event = kernel32.CreateEventW(None, False, False, WAKE_EVENT_NAME)
-    if last_err == 183:  # ERROR_ALREADY_EXISTS
+    if not handle or last_err == 183:  # ERROR_ALREADY_EXISTS
         if wake_event:
             kernel32.SetEvent(wake_event)
             kernel32.CloseHandle(wake_event)
@@ -79,7 +80,7 @@ def acquire_single_instance_mutex():
 
 def release_handles(mutex_handle, wake_event) -> None:
     if os.name == "nt":
-        for h in (mutex_handle, wake_event):
+        for h in (wake_event, mutex_handle):
             if h and h != "ALREADY_RUNNING":
                 try:
                     ctypes.windll.kernel32.CloseHandle(h)
@@ -117,6 +118,7 @@ def main() -> int:
     parser.add_argument("--unregister-deskband", action="store_true", help="從 Windows 工作列『工具列(T)』選單移除")
     parser.add_argument("--restart-explorer", action="store_true", help="註冊後重新整理 Windows 工作列以立即套用")
     parser.add_argument("--self-test", action="store_true", help="執行啟動自我檢測後退出")
+    parser.add_argument("--handoff", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if args.self_test:
@@ -136,6 +138,15 @@ def main() -> int:
             print(msg)
         return 0 if ok else 1
 
+    for attempt in range(101 if args.handoff else 1):
+        mutex_handle, wake_event = acquire_single_instance_mutex()
+        if mutex_handle != "ALREADY_RUNNING":
+            break
+        if args.handoff:
+            time.sleep(0.1)
+    else:
+        return 0
+
     set_taskbar_app_id()
     write_launcher_metadata()
     if not is_deskband_registered(require_machine=is_user_admin()):
@@ -148,12 +159,9 @@ def main() -> int:
         if args.minimized:
             forward_args.append("--minimized")
         if request_uac_elevation(forward_args):
+            release_handles(mutex_handle, wake_event)
             return 0
         # If user declined UAC, continue gracefully in preview/config mode!
-
-    mutex_handle, wake_event = acquire_single_instance_mutex()
-    if mutex_handle == "ALREADY_RUNNING":
-        return 0
 
     if args.minimized:
         store.settings.start_minimized = True
@@ -168,7 +176,7 @@ def main() -> int:
     app_ref: list[AppNetLimiterGUI] = []
 
     def handle_manual_elevate() -> None:
-        release_handles(mutex_handle, wake_event)
+        # Keep both handles until mainloop exits and cleanup completes.
         if request_uac_elevation(["--no-elevate"]):
             if app_ref:
                 app_ref[0].quit_application()

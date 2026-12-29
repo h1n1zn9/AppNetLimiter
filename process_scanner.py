@@ -46,8 +46,8 @@ class PortProcessMapper:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        # (proto_num, local_port) -> (pid, app_key, exe_path, updated_at)
-        self._port_map: Dict[Tuple[int, int], Tuple[int, str, str, float]] = {}
+        # (family, proto_num, local_port) -> (pid, app_key, exe_path, updated_at)
+        self._port_map: Dict[Tuple[int, int, int], Tuple[int, str, str, float]] = {}
         # pid -> (app_key, exe_path, expire_ts)
         self._pid_cache: Dict[int, Tuple[str, str, float]] = {}
         self._last_full_scan = 0.0
@@ -80,23 +80,38 @@ class PortProcessMapper:
                 self._pid_cache[pid] = (app_key, exe_path, now + 30.0)
         return (app_key, exe_path)
 
-    def register_flow_event(self, protocol: int, local_port: int, pid: int, deleted: bool = False) -> None:
+    def register_flow_event(self, protocol: int, local_port: int, pid: Optional[int] = None, deleted: bool = False, family: int = socket.AF_INET) -> None:
         """Update mapping immediately from WinDivert Layer.FLOW kernel notification."""
         if local_port <= 0:
             return
-        key = (int(protocol), int(local_port))
-        if deleted:
+        key = (family, int(protocol), int(local_port))
+        if not pid or pid < 0:
             return
-        app_key, exe_path = self.resolve_pid(pid)
-        if app_key:
-            now = time.monotonic()
+        if deleted:
             with self._lock:
-                self._port_map[key] = (pid, app_key, exe_path, now)
+                current = self._port_map.get(key)
+                if current and current[0] == pid:
+                    del self._port_map[key]
+            return
+        # Invalidate the old owner immediately without holding the packet
+        # lookup lock across psutil calls. A later FLOW event takes priority.
+        pending = (pid, "", "", time.monotonic())
+        with self._lock:
+            self._port_map[key] = pending
+        app_key, exe_path = self.resolve_pid(pid)
+        with self._lock:
+            if self._port_map.get(key) is pending:
+                if app_key:
+                    self._port_map[key] = (pid, app_key, exe_path, pending[3])
+                else:
+                    del self._port_map[key]
 
     def refresh_from_system(self) -> None:
         """Scan active TCP/UDP sockets via psutil to seed and reconcile port mappings."""
         now = time.monotonic()
-        new_entries: Dict[Tuple[int, int], Tuple[int, str, str, float]] = {}
+        with self._lock:
+            before = self._port_map.copy()
+        new_entries: Dict[Tuple[int, int, int], Tuple[int, str, str, float]] = {}
         try:
             conns = psutil.net_connections(kind="inet")
         except (psutil.AccessDenied, OSError):
@@ -112,26 +127,31 @@ class PortProcessMapper:
             if proto == 0:
                 continue
             app_key, exe_path = self.resolve_pid(c.pid)
-            if app_key:
-                new_entries[(proto, lport)] = (c.pid, app_key, exe_path, now)
+            new_entries[(c.family, proto, lport)] = (c.pid, app_key, exe_path, now)
 
         with self._lock:
-            # Preserve very recent Layer.FLOW entries (within last 15s) that might have raced with snapshot
-            merged: Dict[Tuple[int, int], Tuple[int, str, str, float]] = {}
-            for k, val in self._port_map.items():
-                if now - val[3] < 15.0:
-                    merged[k] = val
-            merged.update(new_entries)
-            self._port_map = merged
+            # A FLOW update or deletion during the scan supersedes its snapshot.
+            for key, entry in new_entries.items():
+                if self._port_map.get(key) is before.get(key):
+                    if entry[1]:
+                        self._port_map[key] = entry
+                    elif key in before and before[key][0] != entry[0]:
+                        del self._port_map[key]
+            cutoff = time.monotonic() - 20
+            self._port_map = {k: v for k, v in self._port_map.items() if v[3] > cutoff}
             self._pid_cache = {
                 pid: val for pid, val in self._pid_cache.items() if val[2] > now
             }
             self._last_full_scan = now
 
-    def lookup(self, protocol: int, local_port: int) -> Tuple[str, str]:
+    def lookup(self, protocol: int, local_port: int, family: int = socket.AF_INET) -> Tuple[str, str]:
         """Fast O(1) lookup for packet handler: returns (app_key, exe_path) or ('', '')."""
         with self._lock:
-            entry = self._port_map.get((protocol, local_port))
+            key = (family, protocol, local_port)
+            entry = self._port_map.get(key)
+            if entry and time.monotonic() - entry[3] >= 20:
+                del self._port_map[key]
+                return ("", "")
             if entry is not None:
                 return (entry[1], entry[2])
         return ("", "")

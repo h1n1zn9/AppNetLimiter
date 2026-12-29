@@ -141,10 +141,10 @@ def publish_telemetry(
     dl_str: str,
     ul_str: str,
     rules: List[AppRule],
+    telemetry_path: Optional[str] = None,
 ) -> None:
     """Write live state to %LOCALAPPDATA%\\AppNetLimiter\\telemetry.txt for IPC presence detection."""
-    ipc_dir = get_shared_ipc_dir()
-    tel_path = os.path.join(ipc_dir, "telemetry.txt")
+    tel_path = os.fspath(telemetry_path) if telemetry_path else os.path.join(get_shared_ipc_dir(), "telemetry.txt")
     now_ms = int(time.time() * 1000)
 
     active_summaries = []
@@ -161,8 +161,18 @@ def publish_telemetry(
     payload = (line1 + "\n" + summary_line + "\n").encode("utf-8")
 
     try:
-        with open(tel_path, "wb") as f:
+        try:
+            with open(tel_path, "rb") as f:
+                stamp, _, content = f.read().partition(b"|")
+            # Explorer considers the GUI offline after 4.5 seconds.
+            if content == payload.partition(b"|")[2] and 0 <= now_ms - int(stamp) < 3000:
+                return
+        except (FileNotFoundError, ValueError):
+            pass
+        tmp = tel_path + ".tmp"
+        with open(tmp, "wb") as f:
             f.write(payload)
+        os.replace(tmp, tel_path)
     except OSError:
         pass
 

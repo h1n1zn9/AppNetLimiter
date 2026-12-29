@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import math
 import queue
 import sys
 import threading
@@ -168,8 +169,8 @@ class RuleEditorDialog(ctk.CTkToplevel):
         self._running_apps: List[RunningAppInfo] = []
 
         self.title("編輯應用網路限速規則" if existing_rule else "新增指定應用網路限速")
-        self.geometry("620x630" if existing_rule is None and prefill_app is None else "540x430")
-        self.minsize(520, 410)
+        self.geometry("650x710" if existing_rule is None and prefill_app is None else "600x520")
+        self.minsize(580, 490)
         self.configure(fg_color="#0F172A")
         self.transient(master)
 
@@ -378,11 +379,17 @@ class RuleEditorDialog(ctk.CTkToplevel):
                 command=lambda v=val, u=unit: self._set_speed_field(self.ul_entry, self.ul_unit, v, u),
             ).pack(side="left", padx=2)
 
+        self.path_var = tk.BooleanVar(value=bool(existing_rule and existing_rule.match_full_path))
+        ctk.CTkCheckBox(
+            limits_card, variable=self.path_var,
+            text="僅比對完整路徑（請選取執行檔，路徑未知時不套用）",
+        ).pack(anchor="w", padx=14, pady=6)
+
         # Block all option
         self.block_var = tk.BooleanVar(value=False)
         block_chk = ctk.CTkCheckBox(
             limits_card,
-            text="🚫 完全封鎖此應用的網路連線（禁止上傳與下載）",
+            text="🚫 完全封鎖（僅限 TCP/UDP 外部連線，不含 ICMP 與本機 loopback）",
             variable=self.block_var,
             font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             text_color="#FCA5A5",
@@ -548,6 +555,8 @@ class RuleEditorDialog(ctk.CTkToplevel):
             raise ValueError("限速數值不可為負數")
         if unit_menu.get() == "MB/s":
             val *= 1024.0
+        if not math.isfinite(val * 1024):
+            raise ValueError("無效限速")
         return val
 
     def _submit(self) -> None:
@@ -564,11 +573,22 @@ class RuleEditorDialog(ctk.CTkToplevel):
             return
 
         app_key = normalize_app_key(raw_name)
+        original = self._existing.app_key if self._existing else None
+        if not app_key:
+            messagebox.showwarning("應用程式", "請選取有效的執行檔", parent=self)
+            return
+        if self.path_var.get() and (not os.path.isabs(self._selected_exe_path)
+                                    or normalize_app_key(self._selected_exe_path) != app_key):
+            messagebox.showwarning("完整路徑", "請重新選取名稱相符的執行檔", parent=self)
+            return
+        if original != app_key and self.master.store.get_rule(app_key):
+            if not messagebox.askyesno("覆蓋規則", f"確定覆蓋 {app_key} 的規則？", parent=self):
+                return
         rule = AppRule(
             app_key=app_key,
             display_name=app_key,
             exe_path=self._selected_exe_path,
-            match_full_path=False,
+            match_full_path=self.path_var.get(),
             dl_limit_kbps=dl_kbps,
             ul_limit_kbps=ul_kbps,
             enabled=True if self._existing is None else self._existing.enabled,
@@ -593,6 +613,9 @@ class AppNetLimiterGUI(ctk.CTk):
         super().__init__()
 
         self.store = store
+        if store.load_warning:
+            self.after_idle(lambda: messagebox.showwarning("設定檔警告", store.load_warning, parent=self))
+        self._scan_pending = False
         self.engine = engine
         self._on_request_elevate = on_request_elevate
         self._wake_event_handle = wake_event_handle
@@ -634,6 +657,7 @@ class AppNetLimiterGUI(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_window_close_button)
 
         self._build_layout()
+        self.status_badge.bind("<Button-1>", lambda _: self.engine.start() if self._compute_engine_state()[0] == "driver_error" else None)
         self._sync_engine_rules()
         self._rebuild_rules_list()
         self._refresh_active_apps_panel()
@@ -930,13 +954,13 @@ class AppNetLimiterGUI(ctk.CTk):
     ) -> None:
         RuleEditorDialog(
             self,
-            on_save=self._handle_rule_saved,
+            on_save=lambda rule: self._handle_rule_saved(rule, existing_rule.app_key if existing_rule else None),
             existing_rule=existing_rule,
             prefill_app=prefill_app,
         )
 
-    def _handle_rule_saved(self, rule: AppRule) -> None:
-        self.store.upsert_rule(rule)
+    def _handle_rule_saved(self, rule: AppRule, original_key=None) -> None:
+        self.store.upsert_rule(rule, original_key)
         self._sync_engine_rules()
         self._rebuild_rules_list()
         self._refresh_active_apps_panel()
@@ -1065,7 +1089,7 @@ class AppNetLimiterGUI(ctk.CTk):
                 limit_str = "⏸ 規則已停用"
                 limit_color = "#64748B"
             elif rule.block_all:
-                limit_str = "🚫 已完全封鎖網路"
+                limit_str = "🚫 完全封鎖（僅限 TCP/UDP 外部連線，不含 ICMP 與本機 loopback）"
                 limit_color = "#F87171"
             else:
                 limit_str = f"↓ {format_limit_badge(rule.dl_limit_kbps)}  |  ↑ {format_limit_badge(rule.ul_limit_kbps)}"
@@ -1074,6 +1098,7 @@ class AppNetLimiterGUI(ctk.CTk):
             ctk.CTkLabel(
                 card,
                 text=limit_str,
+                wraplength=200,
                 width=200,
                 anchor="w",
                 font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
@@ -1115,7 +1140,24 @@ class AppNetLimiterGUI(ctk.CTk):
             }
 
     def _refresh_active_apps_panel(self) -> None:
-        self._cached_running_apps = list_running_applications(include_system=False)
+        if self._scan_pending:
+            return
+        self._scan_pending = True
+
+        def scan():
+            apps = None
+            try:
+                apps = list_running_applications(include_system=False)
+            finally:
+                self._enqueue_ui(lambda: self._apply_active_apps(apps))
+
+        threading.Thread(target=scan, name="RunningApps", daemon=True).start()
+
+    def _apply_active_apps(self, apps) -> None:
+        self._scan_pending = False
+        if self._quitting or apps is None:
+            return
+        self._cached_running_apps = apps
         existing_keys = {r.app_key for r in self.store.list_rules()}
         _, _, app_snaps = self.engine.stats.get_snapshot()
 
@@ -1186,8 +1228,10 @@ class AppNetLimiterGUI(ctk.CTk):
     def _compute_engine_state(self) -> tuple[str, int]:
         rules = self.store.list_rules()
         active_count = sum(1 for r in rules if r.has_active_constraint) if self.store.settings.global_enabled else 0
-        if not self.engine.is_admin or not self.engine.driver_active:
+        if not self.engine.is_admin:
             return ("unprivileged", active_count)
+        if not self.engine.driver_active:
+            return ("driver_error", active_count)
         if not self.store.settings.global_enabled:
             return ("paused", 0)
         if active_count > 0:
@@ -1212,6 +1256,9 @@ class AppNetLimiterGUI(ctk.CTk):
                 text="● 流量監控就緒（目前無啟用中的限速上限，零封包延遲）",
                 text_color="#38BDF8",
             )
+        elif state == "driver_error":
+            action = "自動重試中" if self.engine.last_error.startswith("WinDivert NETWORK") else "點此重試"
+            self.status_badge.configure(text=f"● 驅動錯誤（{action}）{self.engine.last_error}", text_color="#F87171")
         elif state == "paused":
             self.status_badge.configure(
                 text="● 全域限速已暫停（所有應用以全速連線）",
@@ -1369,7 +1416,7 @@ class AppNetLimiterGUI(ctk.CTk):
         rules = self.store.list_rules()
         if rules:
             for r in rules[:10]:
-                desc = "封鎖網路" if r.block_all else f"↓{format_limit_badge(r.dl_limit_kbps)} ↑{format_limit_badge(r.ul_limit_kbps)}"
+                desc = "完全封鎖（僅限 TCP/UDP 外部連線，不含 ICMP 與本機 loopback）" if r.block_all else f"↓{format_limit_badge(r.dl_limit_kbps)} ↑{format_limit_badge(r.ul_limit_kbps)}"
                 items.append(
                     pystray.MenuItem(
                         f"{r.app_key} ({desc})",

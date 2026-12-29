@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
+from pathlib import Path
 import os
 import sys
 import threading
@@ -49,7 +51,7 @@ class AppRule:
     dl_limit_kbps: float = 0.0    # Download limit in KB/s (0 = unlimited)
     ul_limit_kbps: float = 0.0    # Upload limit in KB/s (0 = unlimited)
     enabled: bool = True          # Whether this rule is enabled
-    block_all: bool = False       # Whether to completely block all network packets for this app
+    block_all: bool = False       # Block external TCP/UDP only
 
     @property
     def dl_bytes_per_sec(self) -> float:
@@ -86,38 +88,92 @@ class ConfigStore:
         self._lock = threading.RLock()
         if config_path is None:
             config_path = os.path.join(get_default_config_dir(), "limiter_config.json")
-        self.config_path = config_path
+        self.config_path = os.fspath(config_path)
         self.settings = AppSettings()
         self._rules: Dict[str, AppRule] = {}
         self.load()
 
     def load(self) -> None:
         with self._lock:
-            if not os.path.exists(self.config_path):
+            self.load_errors = []
+            self.load_warning = ""
+            self._save_blocked = False
+            path = Path(self.config_path)
+            try:
+                raw = path.read_bytes()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                self._save_blocked = True
+                self.load_warning = f"無法讀取設定，已停止儲存：{exc}"
                 return
             try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                settings_raw = data.get("settings", {})
-                valid_setting_fields = {f.name for f in dataclasses.fields(AppSettings)}
-                filtered_settings = {k: v for k, v in settings_raw.items() if k in valid_setting_fields}
-                self.settings = AppSettings(**filtered_settings)
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError("設定根節點必須為物件")
+            except (ValueError, RecursionError) as exc:
+                self.load_errors.append(str(exc))
+                data = {}
 
-                valid_rule_fields = {f.name for f in dataclasses.fields(AppRule)}
-                loaded_rules: Dict[str, AppRule] = {}
-                for item in data.get("rules", []):
-                    filtered_rule = {k: v for k, v in item.items() if k in valid_rule_fields}
-                    if "app_key" in filtered_rule:
-                        key = normalize_app_key(filtered_rule["app_key"])
-                        filtered_rule["app_key"] = key
-                        loaded_rules[key] = AppRule(**filtered_rule)
-                self._rules = loaded_rules
-            except Exception:
-                # Keep defaults if file is corrupted
-                pass
+            settings = AppSettings()
+            values = data.get("settings", {})
+            if not isinstance(values, dict):
+                self.load_errors.append("settings")
+                values = {}
+            for key, value in values.items():
+                if key not in vars(settings):
+                    continue
+                valid = value in ("dark", "light", "system") if key == "theme_mode" else type(value) is bool
+                if valid:
+                    setattr(settings, key, value)
+                else:
+                    self.load_errors.append(f"settings.{key}")
+
+            rules = {}
+            items = data.get("rules", [])
+            if not isinstance(items, list):
+                self.load_errors.append("rules")
+                items = []
+            for index, item in enumerate(items):
+                try:
+                    if not isinstance(item, dict):
+                        raise ValueError("格式")
+                    rule = AppRule(**{k: v for k, v in item.items() if k in AppRule.__dataclass_fields__})
+                    for key, value in vars(rule).items():
+                        if key.endswith("_kbps"):
+                            valid = type(value) in (float, int) and value >= 0 and math.isfinite(value * 1024.0)
+                        elif key in ("enabled", "block_all", "match_full_path"):
+                            valid = type(value) is bool
+                        else:
+                            valid = isinstance(value, str)
+                        if not valid:
+                            raise ValueError(key)
+                    rule.app_key = normalize_app_key(rule.app_key)
+                    if not rule.app_key or rule.app_key in rules:
+                        raise ValueError("app_key")
+                    rules[rule.app_key] = rule
+                except (TypeError, ValueError, OverflowError) as exc:
+                    self.load_errors.append(f"rules[{index}] {exc}")
+
+            if self.load_errors:
+                backup = Path(self.config_path + ".bak")
+                self.load_warning = "已略過無效設定或規則：" + "、".join(self.load_errors[:5])
+                try:
+                    with backup.open("xb") as f:
+                        f.write(raw)
+                except FileExistsError:
+                    self.load_warning += "\n已保留既有備份，請在儲存前另存原檔。"
+                except OSError as exc:
+                    self._save_blocked = True
+                    self.load_warning += f"\n備份失敗，已停止儲存：{exc}"
+                else:
+                    self.load_warning += f"\n原檔備份：{backup}"
+            self.settings, self._rules = settings, rules
 
     def save(self) -> None:
         with self._lock:
+            if self._save_blocked:
+                raise OSError(self.load_warning)
             os.makedirs(os.path.dirname(os.path.abspath(self.config_path)), exist_ok=True)
             payload = {
                 "settings": dataclasses.asdict(self.settings),
@@ -138,12 +194,14 @@ class ConfigStore:
             r = self._rules.get(key)
             return dataclasses.replace(r) if r else None
 
-    def upsert_rule(self, rule: AppRule) -> AppRule:
+    def upsert_rule(self, rule: AppRule, original_key: Optional[str] = None) -> AppRule:
         key = normalize_app_key(rule.app_key)
         rule.app_key = key
         if not rule.display_name:
             rule.display_name = key
         with self._lock:
+            if original_key and original_key != key:
+                self._rules.pop(original_key, None)
             self._rules[key] = dataclasses.replace(rule)
             self.save()
             return dataclasses.replace(self._rules[key])

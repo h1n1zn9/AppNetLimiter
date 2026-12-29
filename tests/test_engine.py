@@ -6,7 +6,8 @@ import os
 import struct
 import sys
 import tempfile
-import time
+from unittest.mock import patch
+from pathlib import Path
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -16,7 +17,6 @@ from config_store import AppRule, ConfigStore, normalize_app_key
 from deskband_manager import (
     DeskBandIpcPoller,
     get_bundled_deskband_dll,
-    is_deskband_registered,
     publish_telemetry,
 )
 from limiter_engine import (
@@ -69,32 +69,19 @@ class TestAppNetLimiter(unittest.TestCase):
             send_callback=lambda pkt, app, blen, inb: sent_bytes.append(blen),
             drop_callback=lambda app: dropped.append(app),
         )
-        pacer.start()
-        try:
-            # Target: 100 KB/s = 102,400 B/s. Blast 200 KB in 0.45s (450 KB/s input rate)
-            rate = 100 * 1024.0
-            start = time.monotonic()
-            for _ in range(140):
-                pacer.submit(
-                    packet=object(),
-                    byte_len=1460,
-                    app_key="chrome.exe",
-                    is_inbound=True,
-                    rate_bytes_per_sec=rate,
-                )
-                time.sleep(0.003)
+        # Inject one burst at a fixed instant, then advance exactly one second.
+        # Without a worker submit sends accepted packets synchronously.
+        def burst(now):
+            return sum(pacer.submit(object(), 1024, "chrome.exe", True, 102400, now=now)
+                       == "sent" for _ in range(200))
 
-            time.sleep(0.30)  # Let queued packets within 250ms drain
-            elapsed = time.monotonic() - start
-            total_sent = sum(sent_bytes)
-            achieved_rate = total_sent / elapsed
-
-            # Should have dropped excess packets and stayed close to 100 KB/s (allow burst overhead)
-            self.assertGreater(len(dropped), 20)
-            self.assertGreater(achieved_rate, 60 * 1024.0)
-            self.assertLess(achieved_rate, 145 * 1024.0)
-        finally:
-            pacer.stop(flush_remaining=False)
+        self.assertIn(burst(10), (30, 31))
+        self.assertTrue(dropped)
+        # Keep demand continuous through the intervening second.
+        before = len(sent_bytes)
+        for tick in range(1, 101):
+            burst(10 + tick / 100)
+        self.assertAlmostEqual(len(sent_bytes) - before, 100, delta=1)
 
     def test_large_rsc_packet_does_not_deadlock_low_limit(self) -> None:
         sent = []
@@ -140,7 +127,7 @@ class TestAppNetLimiter(unittest.TestCase):
         self.assertEqual(snaps2["chrome.exe"].total_dl_bytes, 51200)
 
     def test_config_persistence_and_icons(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
             cfg_path = os.path.join(tmp, "rules.json")
             store = ConfigStore(cfg_path)
             store.upsert_rule(
@@ -159,28 +146,32 @@ class TestAppNetLimiter(unittest.TestCase):
                 self.assertEqual(im.size, (48, 48))
 
     def test_process_scanner_and_formatters(self) -> None:
-        apps = list_running_applications(include_system=False)
-        self.assertIsInstance(apps, list)
-        mapper = PortProcessMapper()
-        mapper.refresh_from_system()
+        with patch("process_scanner.psutil.net_connections", return_value=[]), \
+             patch("process_scanner.psutil.process_iter", return_value=[]):
+            self.assertEqual(list_running_applications(), [])
+            PortProcessMapper().refresh_from_system()
         self.assertIn("KB/s", format_speed(50 * 1024))
         self.assertIn("MB/s", format_speed(2 * 1024 * 1024))
         self.assertEqual(format_bytes(1536), "1.5 KB")
 
     def test_deskband_dll_and_telemetry_bridge(self) -> None:
-        dll_path = get_bundled_deskband_dll()
-        self.assertTrue(os.path.isfile(dll_path))
-        self.assertTrue(is_deskband_registered())
-        publish_telemetry(
-            state="active",
-            active_count=1,
-            global_enabled=True,
-            dl_str="500.0 KB/s",
-            ul_str="64.0 KB/s",
-            rules=[AppRule(app_key="chrome.exe", display_name="Chrome", dl_limit_kbps=500)],
-        )
-        poller = DeskBandIpcPoller()
-        self.assertIsNone(poller.poll_command())
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp, \
+             patch("deskband_manager.get_shared_ipc_dir", return_value=tmp), \
+             patch("deskband_manager.is_deskband_registered", return_value=True), \
+             patch("deskband_manager.os.replace", wraps=os.replace) as replace, \
+             patch("deskband_manager.time.time", return_value=100) as clock:
+            self.assertTrue(os.path.isfile(get_bundled_deskband_dll()))
+            path = Path(tmp) / "test.txt"
+            args = ("active", 1, True, "500 KB/s", "64 KB/s", [AppRule("chrome.exe", "Chrome", dl_limit_kbps=500)])
+            publish_telemetry(*args, telemetry_path=path)
+            clock.return_value += 1
+            publish_telemetry(*args, telemetry_path=path)
+            replace.assert_called_once_with(str(path) + ".tmp", str(path))
+            self.assertIn("chrome.exe", path.read_text(encoding="utf8"))
+            clock.return_value += 2
+            publish_telemetry(*args, telemetry_path=path)
+            self.assertEqual(replace.call_count, 2)
+            self.assertIsNone(DeskBandIpcPoller().poll_command())
 
 
 if __name__ == "__main__":

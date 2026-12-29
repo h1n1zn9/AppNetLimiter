@@ -15,11 +15,12 @@ import heapq
 import logging
 import os
 import shutil
+import socket
 import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Deque, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import psutil
 
@@ -132,25 +133,31 @@ class AppTrafficSnapshot:
 class TrafficStatsTracker:
     """Thread-safe sliding-window (1.0s) bandwidth meter per application and system-wide."""
 
-    WINDOW_SEC = 1.0
+    BUCKETS_PER_SECOND = 10
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        # app_key -> deque of (monotonic_ts, dl_bytes, ul_bytes)
-        self._samples: Dict[str, Deque[Tuple[float, int, int]]] = collections.defaultdict(collections.deque)
-        self._totals: Dict[str, List[int]] = collections.defaultdict(lambda: [0, 0, 0])  # [dl, ul, dropped]
-        self._sys_samples: Deque[Tuple[float, int, int]] = collections.deque()
+        self._samples = collections.defaultdict(lambda: collections.deque(maxlen=self.BUCKETS_PER_SECOND))
+        self._totals = collections.defaultdict(lambda: [0, 0, 0])
+        self._sys_samples = collections.deque(maxlen=self.BUCKETS_PER_SECOND)
+
+    @staticmethod
+    def _add(buckets, tick, dl, ul):
+        if not buckets or buckets[-1][0] != tick:
+            buckets.append([tick, 0, 0])
+        buckets[-1][1] += dl
+        buckets[-1][2] += ul
 
     def record_packet(self, app_key: str, byte_len: int, is_inbound: bool, now: Optional[float] = None) -> None:
         if byte_len <= 0:
             return
-        ts = time.monotonic() if now is None else now
         dl = byte_len if is_inbound else 0
         ul = 0 if is_inbound else byte_len
         with self._lock:
-            self._sys_samples.append((ts, dl, ul))
+            tick = int((time.monotonic() if now is None else now) * self.BUCKETS_PER_SECOND)
+            self._add(self._sys_samples, tick, dl, ul)
             if app_key:
-                self._samples[app_key].append((ts, dl, ul))
+                self._add(self._samples[app_key], tick, dl, ul)
                 tot = self._totals[app_key]
                 tot[0] += dl
                 tot[1] += ul
@@ -164,47 +171,22 @@ class TrafficStatsTracker:
     def get_snapshot(self, now: Optional[float] = None) -> Tuple[float, float, Dict[str, AppTrafficSnapshot]]:
         """Return (sys_dl_bps, sys_ul_bps, {app_key: AppTrafficSnapshot})."""
         ts = time.monotonic() if now is None else now
-        cutoff = ts - self.WINDOW_SEC
-        result: Dict[str, AppTrafficSnapshot] = {}
+        tick = int(ts * self.BUCKETS_PER_SECOND)
+
+        def rates(buckets):
+            dl = ul = 0
+            for t, down, up in buckets:
+                if tick - self.BUCKETS_PER_SECOND < t <= tick:
+                    dl += down
+                    ul += up
+            return float(dl), float(ul)
 
         with self._lock:
-            while self._sys_samples and self._sys_samples[0][0] < cutoff:
-                self._sys_samples.popleft()
-            sys_dl = sum(item[1] for item in self._sys_samples) / self.WINDOW_SEC
-            sys_ul = sum(item[2] for item in self._sys_samples) / self.WINDOW_SEC
-
-            stale_keys = []
-            for key, dq in self._samples.items():
-                while dq and dq[0][0] < cutoff:
-                    dq.popleft()
-                dl_rate = sum(item[1] for item in dq) / self.WINDOW_SEC
-                ul_rate = sum(item[2] for item in dq) / self.WINDOW_SEC
-                tot = self._totals[key]
-                result[key] = AppTrafficSnapshot(
-                    app_key=key,
-                    dl_bytes_per_sec=dl_rate,
-                    ul_bytes_per_sec=ul_rate,
-                    total_dl_bytes=tot[0],
-                    total_ul_bytes=tot[1],
-                    dropped_packets=tot[2],
-                )
-                if not dq and tot[0] == 0 and tot[1] == 0:
-                    stale_keys.append(key)
-
-            for k in stale_keys:
-                self._samples.pop(k, None)
-
-            # Include apps that have cumulative totals even if idle right now
-            for key, tot in self._totals.items():
-                if key not in result:
-                    result[key] = AppTrafficSnapshot(
-                        app_key=key,
-                        dl_bytes_per_sec=0.0,
-                        ul_bytes_per_sec=0.0,
-                        total_dl_bytes=tot[0],
-                        total_ul_bytes=tot[1],
-                        dropped_packets=tot[2],
-                    )
+            sys_dl, sys_ul = rates(self._sys_samples)
+            result = {
+                key: AppTrafficSnapshot(key, *rates(self._samples.get(key, ())), *tot)
+                for key, tot in self._totals.items()
+            }
 
         return (sys_dl, sys_ul, result)
 
@@ -385,6 +367,7 @@ class NetworkLimiterEngine:
             drop_callback=self.stats.record_drop,
         )
 
+        self._scanner_stop = threading.Event()
         self._mode_event = threading.Event()
         self._threads: List[threading.Thread] = []
 
@@ -433,26 +416,26 @@ class NetworkLimiterEngine:
             rule = self._rules.get(app_key)
             if rule is None or not rule.enabled:
                 return None
-            if rule.match_full_path and rule.exe_path and exe_path:
-                if os.path.normcase(rule.exe_path) != os.path.normcase(exe_path):
+            if rule.match_full_path:
+                if not rule.exe_path or not exe_path:
+                    return None
+                if not os.path.isabs(rule.exe_path) or not os.path.isabs(exe_path):
+                    return None
+                if os.path.normcase(os.path.normpath(rule.exe_path)) != os.path.normcase(os.path.normpath(exe_path)):
                     return None
             return rule
 
     def start(self) -> bool:
         """Start background socket scanner and (if Administrator) WinDivert kernel handles."""
-        if self._running:
+        if self._flow_divert is not None:
+            # NETWORK has its own automatic retry loop.
             return self._driver_active
 
-        self._running = True
-        self.mapper.refresh_from_system()
-
-        scanner_thread = threading.Thread(
-            target=self._socket_refresh_loop,
-            name="SocketMapperRefresh",
-            daemon=True,
-        )
-        scanner_thread.start()
-        self._threads.append(scanner_thread)
+        if not self._threads:
+            self._scanner_stop.clear()
+            scanner = threading.Thread(target=self._socket_refresh_loop, name="SocketMapperRefresh", daemon=True)
+            scanner.start()
+            self._threads.append(scanner)
 
         if not self.is_admin:
             self._driver_active = False
@@ -467,6 +450,7 @@ class NetworkLimiterEngine:
             # Test opening Flow layer handle first to confirm WinDivert driver works
             flow_w = pydivert.WinDivert("true", layer=Layer.FLOW, flags=Flag.SNIFF | Flag.RECV_ONLY)
             flow_w.open()
+            self._running = True
             self._flow_divert = flow_w
             self._driver_active = True
             self._last_error = ""
@@ -475,8 +459,6 @@ class NetworkLimiterEngine:
             self._last_error = f"無法啟動 WinDivert 驅動: {exc}"
             logger.warning("WinDivert startup failed: %s", exc)
             return False
-
-        self._pacer.start()
 
         flow_thread = threading.Thread(target=self._flow_listener_loop, name="WinDivertFlowThread", daemon=True)
         net_thread = threading.Thread(target=self._network_supervisor_loop, name="WinDivertNetSupervisor", daemon=True)
@@ -487,25 +469,21 @@ class NetworkLimiterEngine:
 
     def stop(self) -> None:
         """Cleanly shut down pacer and WinDivert handles so system traffic is never stranded."""
-        if not self._running:
+        if not self._threads:
             return
+        self._scanner_stop.set()
         self._running = False
         self._mode_event.set()
 
-        # Flush queued packets BEFORE closing network handle
-        self._pacer.stop(flush_remaining=True)
-
-        self._shutdown_and_close_handle(self._active_net_divert)
-        self._active_net_divert = None
-        self._shaping_active = False
-
+        # Supervisor owns pacer flush and NETWORK close, including during stop.
         self._shutdown_and_close_handle(self._flow_divert)
         self._flow_divert = None
         self._driver_active = False
 
         for t in self._threads:
-            t.join(timeout=1.0)
+            t.join()
         self._threads.clear()
+        self._driver_active = False
 
     @staticmethod
     def _prepare_stable_windivert_files() -> None:
@@ -559,14 +537,12 @@ class NetworkLimiterEngine:
             pass
 
     def _socket_refresh_loop(self) -> None:
+        self.mapper.refresh_from_system()
         prev_nic_counters: Dict[str, Tuple[int, int]] = {}
         prev_ts = time.monotonic()
         ticks = 0
 
-        while self._running:
-            time.sleep(0.5)
-            if not self._running:
-                break
+        while not self._scanner_stop.wait(0.5):
 
             now = time.monotonic()
             # Fallback system-wide live speed sampling via OS NIC counters when WinDivert is not active
@@ -619,12 +595,16 @@ class NetworkLimiterEngine:
             try:
                 pkt = w.recv()
                 flow = pkt.wd_addr.u.Flow
-                deleted = pkt.event == 1
+                event = getattr(pkt.event, "value", pkt.event)
+                if event not in (1, 2):  # FLOW_ESTABLISHED / FLOW_DELETED
+                    continue
+                deleted = event == 2
                 self.mapper.register_flow_event(
                     protocol=int(flow.Protocol),
                     local_port=int(flow.LocalPort),
                     pid=int(flow.ProcessId),
                     deleted=deleted,
+                    family=socket.AF_INET6 if getattr(pkt.wd_addr, "IPv6", False) else socket.AF_INET,
                 )
             except OSError:
                 if not self._running:
@@ -647,6 +627,7 @@ class NetworkLimiterEngine:
             flags = Flag.DEFAULT if want_shaping else (Flag.SNIFF | Flag.RECV_ONLY)
 
             w = None
+            watcher = None
             try:
                 w = pydivert.WinDivert(net_filter, layer=Layer.NETWORK, priority=0, flags=flags)
                 w.open()
@@ -656,6 +637,12 @@ class NetworkLimiterEngine:
                 except Exception:
                     pass
 
+                if not self._running:
+                    break
+                self._driver_active = True
+                self._last_error = ""
+                if want_shaping:
+                    self._pacer.start()
                 self._active_net_divert = w
                 self._shaping_active = want_shaping
                 self._mode_event.clear()
@@ -675,41 +662,39 @@ class NetworkLimiterEngine:
 
             except Exception as exc:
                 if self._running:
+                    self._last_error = f"WinDivert NETWORK: {exc}"
+                    self._driver_active = False
                     logger.warning("Network loop error: %s", exc)
                     time.sleep(0.25)
             finally:
-                if not want_shaping or not self._running:
-                    pass
-                else:
-                    # Flush pacer packets belonging to this handle before closing it
+                if want_shaping:
                     self._pacer.stop(flush_remaining=True)
-                    if self._running:
-                        self._pacer.start()
-                self._shutdown_and_close_handle(w)
                 if self._active_net_divert is w:
                     self._active_net_divert = None
+                if watcher is not None and watcher.ident is not None:
+                    self._mode_event.set()
+                    watcher.join()
+                self._shutdown_and_close_handle(w)
                 self._shaping_active = False
 
-    def _watch_mode_transition(self, handle_obj, current_shaping: bool) -> None:
-        while self._running and getattr(handle_obj, "is_open", False):
-            self._mode_event.wait(timeout=0.5)
-            if not self._running:
-                self._shutdown_and_close_handle(handle_obj)
-                return
-            if self._mode_event.is_set():
-                self._mode_event.clear()
-                desired = self._has_active_shaping_rules()
-                if desired != current_shaping:
-                    # Unblock WinDivertRecv so supervisor immediately reopens in new mode
-                    try:
-                        from pydivert import windivert_dll
+    @staticmethod
+    def _interrupt_recv(handle):
+        try:
+            from pydivert import windivert_dll
+            # Shut down receive only. Queued sends must remain possible.
+            windivert_dll.WinDivertShutdown(handle._handle, 1)
+        except Exception:
+            handle.close()
 
-                        raw_h = getattr(handle_obj, "_handle", None)
-                        if raw_h:
-                            windivert_dll.WinDivertShutdown(raw_h, self.WINDIVERT_SHUTDOWN_BOTH)
-                    except Exception:
-                        pass
-                    return
+    def _watch_mode_transition(self, handle_obj, current_shaping: bool) -> None:
+        while self._active_net_divert is handle_obj and handle_obj.is_open:
+            self._mode_event.wait(timeout=0.2)
+            self._mode_event.clear()
+            if self._active_net_divert is not handle_obj:
+                return
+            if not self._running or self._has_active_shaping_rules() != current_shaping:
+                self._interrupt_recv(handle_obj)
+                return
 
     def _run_sniff_recv_loop(self, w) -> None:
         """Passive monitoring mode: packets are NOT diverted, zero latency impact."""
@@ -721,7 +706,7 @@ class NetworkLimiterEngine:
             byte_len = len(pkt._raw)
             is_inbound = pkt._direction == 1
             proto, lport = extract_proto_and_local_port(pkt)
-            app_key, _ = self.mapper.lookup(proto, lport) if lport else ("", "")
+            app_key, _ = self.mapper.lookup(proto, lport, socket.AF_INET6 if pkt._raw[0] >> 4 == 6 else socket.AF_INET) if lport else ("", "")
             self.stats.record_packet(app_key, byte_len, is_inbound)
 
     def _run_shaping_recv_loop(self, w) -> None:
@@ -735,7 +720,7 @@ class NetworkLimiterEngine:
             byte_len = len(pkt._raw)
             is_inbound = pkt._direction == 1
             proto, lport = extract_proto_and_local_port(pkt)
-            app_key, exe_path = self.mapper.lookup(proto, lport) if lport else ("", "")
+            app_key, exe_path = self.mapper.lookup(proto, lport, socket.AF_INET6 if pkt._raw[0] >> 4 == 6 else socket.AF_INET) if lport else ("", "")
 
             rule = self._match_rule(app_key, exe_path) if app_key else None
             if rule is None:
