@@ -24,7 +24,7 @@
 ## 🚀 快速開始
 
 1. **直接執行單一獨立執行檔（免安裝、無須 Python 環境）**：
-   直接下載並雙擊執行倉庫根目錄的 **`AppNetLimiter.exe`** 即可使用（單一檔案內已完整封裝核心驅動與工作列元件，隨處可放、不產生多餘雜檔）。
+   前往 **[GitHub Releases](https://github.com/h1n1zn9/AppNetLimiter/releases/latest)** 下載最新單一獨立執行檔 **`AppNetLimiter.exe`**，雙擊即可使用（單一檔案內已完整封裝核心驅動與工作列元件，隨處可放、不產生多餘雜檔）。
 2. **查看詳細操作步驟**：
    請閱讀 **[使用教學.md](./使用教學.md)**。
 
@@ -34,7 +34,7 @@
 
 | 檔案 / 目錄 | 說明 |
 | :--- | :--- |
-| `AppNetLimiter.exe` | 單一獨立免安裝執行檔（內含所有驅動與工具列元件） |
+| `AppNetLimiter.exe`（Releases） | 單一獨立免安裝執行檔，於 [GitHub Releases](https://github.com/h1n1zn9/AppNetLimiter/releases) 發布（不納入 Git 追蹤） |
 | `使用教學.md` | 完整功能操作教學、CLI 參數與常見問題排解 |
 | `main.py` | 應用程式進入點、單一實例鎖、UAC 提權與 CLI 參數處理 |
 | `gui.py` | CustomTkinter 主視窗、規則編輯器、系統匣與桌面懸浮流量窗 |

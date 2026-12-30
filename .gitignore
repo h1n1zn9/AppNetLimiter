@@ -4,10 +4,15 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# PyInstaller intermediate & output folders (standalone AppNetLimiter.exe at root is tracked)
+# PyInstaller intermediate & output folders (distributed via GitHub Releases)
 build/
 dist/
 dist_v2/
+/AppNetLimiter.exe
+
+# Compiled DeskBand artifacts (built from deskband/AppNetLimiterDeskBand.cs)
+deskband/AppNetLimiterDeskBand.dll
+deskband/AppNetLimiterDeskBand.dll.fullname
 
 # Local runtime / personal configuration
 limiter_config.json
