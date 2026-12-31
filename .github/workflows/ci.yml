@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install psutil Pillow
+      - run: python -m pip install psutil Pillow pydivert
       - name: Build DeskBand DLL
         run: powershell -NoProfile -ExecutionPolicy Bypass -File deskband\build_deskband.ps1
       - run: python -m unittest discover -s tests -v

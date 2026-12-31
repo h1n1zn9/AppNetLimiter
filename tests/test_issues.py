@@ -1,5 +1,6 @@
 """Offline boundaries for issues 10 through 16."""
 import ctypes
+import importlib.util
 import os
 from pathlib import Path
 import socket
@@ -305,6 +306,7 @@ class IssueTests(unittest.TestCase):
             e._inject_and_record(None, "x", 10, False)
         self.assertEqual(e.stats.get_snapshot()[2]["x"].total_ul_bytes, 10)
 
+    @unittest.skipUnless(importlib.util.find_spec("pydivert"), "pydivert 未安裝")
     def test_native_filter_compiler_without_driver(self):
         rules = {"a": AppRule("a", "A", ul_limit_kbps=1)}
         ports = {(2, 6, n): (8, "a", "", 0) for n in range(1, 1001, 2)}
