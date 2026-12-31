@@ -1650,8 +1650,8 @@ namespace AppNetLimiterDeskBand
 
                 if ((pdbi.dwMask & DeskBandConstants.DBIM_ACTUAL) != 0)
                 {
-                    pdbi.ptActual.x = 154;
-                    pdbi.ptActual.y = 40;
+                    pdbi.ptActual.x = TaskbarSpeedControl.Pixels(154, dpiScale);
+                    pdbi.ptActual.y = TaskbarSpeedControl.Pixels(40, dpiScale);
                 }
 
                 if ((pdbi.dwMask & DeskBandConstants.DBIM_TITLE) != 0)

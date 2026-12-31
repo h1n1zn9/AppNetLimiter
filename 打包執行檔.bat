@@ -1,6 +1,14 @@
 @echo off
 chcp 65001 >nul
-cd /d "%~dp0"
+setlocal
+cd /d "%~dp0" || exit /b 1
+if not exist ".venv\Scripts\python.exe" (
+echo 請安裝 Python 並在專案目錄執行
+echo python -m venv .venv
+echo .venv\Scripts\python.exe -m pip install -r requirements.txt pyinstaller
+pause
+exit /b 1
+)
 echo [1/2] 編譯 Windows 工作列即時網速工具列 (AppNetLimiterDeskBand.dll)...
 powershell -NoProfile -ExecutionPolicy Bypass -File "deskband\build_deskband.ps1"
 if errorlevel 1 (
@@ -18,6 +26,11 @@ if errorlevel 1 (
 )
 
 copy /y "dist\AppNetLimiter.exe" "AppNetLimiter.exe" >nul
+if errorlevel 1 (
+    echo 複製失敗，AppNetLimiter.exe 可能正在執行或被鎖定。請關閉程式後重試。
+    pause
+    exit /b 1
+)
 
 echo.
 echo 單檔版打包完成！只需單獨一顆檔案即可隨處執行：

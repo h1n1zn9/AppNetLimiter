@@ -146,11 +146,11 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual(gui.AppNetLimiterGUI._compute_engine_state(ui)[0], "driver_error")
             self.assertTrue(engine.start())
             self.assertFalse(engine.last_error)
-            self.assertEqual(thread.call_count, 3)
+            self.assertEqual(thread.call_count, 4)
             engine.stop()
             self.assertFalse(engine._threads)
             self.assertTrue(engine.start())
-            self.assertEqual(thread.call_count, 6)
+            self.assertEqual(thread.call_count, 8)
             engine.stop()
 
     def test_supervisor_reopens_after_error(self):
@@ -173,43 +173,60 @@ class RegressionTests(unittest.TestCase):
         self.assertFalse(engine.last_error)
         self.assertEqual(driver.WinDivert.call_count, 2)
 
+        self.assertEqual(driver.WinDivert.call_args.kwargs["priority"], -100)
+        self.assertEqual(driver.WinDivert.call_args.kwargs["flags"], 3)
+
     def test_mode_convergence(self):
         engine = NetworkLimiterEngine()
         engine._running = True
-        shaping = threading.Event()
-        wake = threading.Event()
+        engine.mapper.resolve_pid = lambda pid: ("x.exe", "")
+        engine.sync_rules([AppRule("x", "X", block_all=True)], True)
+        calls = []
+        first, second = Mock(), Mock()
         driver = Mock()
-        handle = driver.WinDivert.return_value
-        handle.is_open = True
-        driver.windivert_dll.WinDivertShutdown.side_effect = lambda *_: wake.set()
+        driver.WinDivert.side_effect = [first, second]
+        driver.WinDivert.check_filter.return_value = (True, 0, "")
         flags = NS(DEFAULT=0, SNIFF=1, RECV_ONLY=2)
         modules = {"pydivert": driver, "pydivert.consts": NS(Flag=flags, Layer=NS(NETWORK=0), Param=Mock())}
+        waiting = threading.Event()
+        wake = threading.Event()
+        driver.windivert_dll.WinDivertShutdown.side_effect = lambda h, how: wake.set() if how == 1 else None
 
-        def switch_during_open():
-            # Supervisor has picked SNIFF but will clear the event after open.
-            for i in range(50):
-                engine.sync_rules([AppRule("x", "X", block_all=True)], bool(i % 2))
-
-        handle.open.side_effect = lambda: switch_during_open() if handle.open.call_count == 1 else None
-
-        def monitor(_):
-            if not wake.wait(3):
+        def receive(w):
+            if w is first:
+                with engine._pacer._cond:
+                    engine._pacer._heap.append((1e15, 1, "pkt", "x.exe", 1, False))
+                    engine._pacer._next_time["x.exe", False] = 123
+                engine.mapper.register_flow_event(6, 81, 10)
+                if wake.wait(3):
+                    calls.append("shutdown")
+            else:
                 engine._running = False
 
-        def shape(_):
-            shaping.set()
-            engine._running = False
+        first.send.side_effect = lambda *a, **kw: calls.append("send")
+        first.close.side_effect = lambda: calls.append("close")
+        second.open.side_effect = lambda: calls.append(engine._pacer._next_time.get(("x.exe", False)))
+        engine._run_shaping_recv_loop = receive
+        original = engine._desired_filter
 
-        engine._run_sniff_recv_loop = monitor
-        engine._run_shaping_recv_loop = shape
-        engine._pacer = Mock()
+        def desired():
+            result = original()
+            waiting.set()
+            return result
+
+        engine._desired_filter = desired
         with patch.dict(sys.modules, modules):
-            worker = threading.Thread(target=engine._network_supervisor_loop, daemon=True)
+            worker = threading.Thread(target=engine._shaping_supervisor_loop, daemon=True)
             worker.start()
-            self.assertTrue(shaping.wait(5))
-            worker.join(3)
+            self.assertTrue(waiting.wait(2))
+            driver.WinDivert.assert_not_called()
+            engine.mapper.register_flow_event(6, 80, 10)
+            worker.join(5)
             self.assertFalse(worker.is_alive())
-            engine._pacer.stop.assert_called_once_with(flush_remaining=True)
+        self.assertEqual(calls, ["shutdown", "send", "close", 123])
+        self.assertEqual(driver.WinDivert.call_count, 2)
+        self.assertEqual(driver.WinDivert.call_args.kwargs["priority"], 0)
+        self.assertIn("81", driver.WinDivert.call_args.args[0])
 
     def test_duplicate_and_cancelled_uac(self):
         ui = Mock()

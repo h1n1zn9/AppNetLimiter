@@ -15,7 +15,7 @@
 - **🎯 指定應用程式雙向限速與斷網**：
   - 依執行檔名稱（如 `chrome.exe`、`steam.exe`、`discord.exe`）或瀏覽任意 `.exe` 設定獨立下載與上傳上限（`KB/s` / `MB/s`），亦支援單一應用完全斷網封鎖。
 - **⚙️ 平滑封包排程核心（WinDivert）**：
-  - 透過 `Layer.FLOW` 即時追蹤程序連線 Port 與 PID 對應，搭配 **Virtual-Time Token Pacing + Bounded Tail-Drop** 演算法，相容 Windows 大封包合併（RSC/LSO），限速精準平滑；無活動規則時自動切換為零延遲監控模式。
+  - 透過 `Layer.FLOW` 即時追蹤程序連線 Port 與 PID 對應，搭配 **Virtual-Time Token Pacing + Bounded Tail-Drop** 演算法，相容 Windows 大封包合併（RSC/LSO），限速精準平滑；被動統計持續運作，僅在有目標埠時才開啟主動攔截。
 - **📌 系統匣常駐與桌面懸浮流量窗**：
   - 支援關閉視窗自動縮至右下角系統匣背景執行，以及可自由拖曳的置頂迷你「懸浮流量窗」。
 
@@ -24,7 +24,7 @@
 ## 🚀 快速開始
 
 1. **直接執行單一獨立執行檔（免安裝、無須 Python 環境）**：
-   前往 **[GitHub Releases](https://github.com/h1n1zn9/AppNetLimiter/releases/latest)** 下載最新單一獨立執行檔 **`AppNetLimiter.exe`**，雙擊即可使用（單一檔案內已完整封裝核心驅動與工作列元件，隨處可放、不產生多餘雜檔）。
+   前往 **[GitHub Releases](https://github.com/h1n1zn9/AppNetLimiter/releases/latest)** 下載最新單一獨立執行檔 **`AppNetLimiter.exe`**，雙擊即可使用（單一檔案內已完整封裝核心驅動與工作列元件）。
 2. **查看詳細操作步驟**：
    請閱讀 **[使用教學.md](./使用教學.md)**。
 
@@ -45,3 +45,20 @@
 | `deskband/` | C# 原生 `IDeskBand2` 即時上下載測速工具列原始碼與編譯腳本 |
 | `tests/` | 封包解析、限速排程器、統計器與設定模組自動化單元測試 |
 | `打包執行檔.bat` | 一鍵重新編譯 C# 工具列 DLL 並透過 PyInstaller 封裝單一 `.exe` |
+
+## 執行時建立的檔案與登錄項目
+
+實際建立的項目取決於使用的功能與權限。
+
+- `%LOCALAPPDATA%\AppNetLimiter\` 存放設定 `limiter_config.json`、備份 `limiter_config.json.bak` 和暫存檔 `limiter_config.json.tmp`。主程式與工具列使用 `launcher_path.txt`、`telemetry.txt`、`ipc_cmd.txt`、`toolbar_settings.ini`，寫入時可能有 `.tmp`。非單檔模式也可能建立 `app_net_limiter.ico`。
+- 使用者工具列位於同目錄下的 `DeskBand\AppNetLimiterDeskBand.dll`，另有 `AppNetLimiterDeskBand.dll.fullname` 和更新時保留的 `AppNetLimiterDeskBand.old.<ts>.dll`。
+- 以系統管理員啟動單檔版時，程式會將 `WinDivert64.dll` 和 `WinDivert64.sys` 部署至 `%ProgramData%\AppNetLimiter\Driver\` 並鎖定 ACL。執行期間使用 `WinDivert` 核心驅動服務。
+- 以系統管理員註冊工具列時，另將 `AppNetLimiterDeskBand.dll` 部署至 `%ProgramFiles%\AppNetLimiter\DeskBand\` 並鎖定 ACL。
+- 工具列註冊會寫入 `HKCU\Software\Classes\CLSID\{9A4E8C62-5D31-4B8F-9E27-C1804F62B9D1}` 和 `HKCU\Software\Classes\AppNetLimiter.DeskBand`。全機註冊另寫入 `HKLM\Software\Classes\CLSID\{9A4E8C62-5D31-4B8F-9E27-C1804F62B9D1}` 和 `HKLM\Software\Classes\AppNetLimiter.DeskBand`。
+
+## 完整移除步驟
+
+1. 從系統匣選擇「完全結束程式」。如需保留規則，先備份 `limiter_config.json`。
+2. 在工作列的「工具列」取消勾選 AppNetLimiter。**刪除 DLL 前**，在主程式目錄開啟 PowerShell，執行 `.\AppNetLimiter.exe --unregister-deskband`，確認取消註冊成功。曾以系統管理員註冊者也須以系統管理員執行。
+3. 在工作管理員中重新啟動「Windows 檔案總管」（Explorer），讓它釋放 DLL。
+4. 刪除 `%LOCALAPPDATA%\AppNetLimiter\`、`%ProgramData%\AppNetLimiter\Driver\`、`%ProgramFiles%\AppNetLimiter\DeskBand\` 與主程式 `AppNetLimiter.exe`。受保護的目錄需要管理員權限。若驅動仍被占用，請重新開機後再試。

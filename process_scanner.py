@@ -54,6 +54,30 @@ class PortProcessMapper:
         self._dual = {}
         self._last_full_scan = 0.0
 
+        self.on_change = None
+
+    def clear_flows(self):
+        """FLOW deletions cannot be matched across driver sessions."""
+        with self._lock:
+            self._flows.clear()
+            self._port_map.clear()
+            self._dual.clear()
+            self._pid_cache.clear()
+
+    def snapshot(self):
+        with self._lock:
+            return self._port_map.copy()
+
+    def _set_entry(self, key, entry=None):
+        """Called under _lock. Listener may schedule work but must not read the mapper."""
+        old = self._port_map.get(key)
+        if entry is None:
+            self._port_map.pop(key, None)
+        else:
+            self._port_map[key] = entry
+        if self.on_change and (old and old[1:3]) != (entry and entry[1:3]):
+            self.on_change(old, entry)
+
     def resolve_pid(self, pid: int) -> Tuple[str, str]:
         """Resolve a Windows PID to (normalized_app_key, exe_path) with caching."""
         if pid <= 4:
@@ -109,21 +133,26 @@ class PortProcessMapper:
                     del self._flows[owner]
                 current = self._port_map.get(key)
                 if current and current[0] == pid:
-                    del self._port_map[key]
+                    self._set_entry(key)
                 return
             flows = self._flows.setdefault(owner, {})
-            if remote_addr or remote_port:
-                flows[endpoint] = 1
-            else:
-                flows[endpoint] = flows.get(endpoint, 0) + 1
-            self._port_map[key] = pending
+            flows[endpoint] = flows.get(endpoint, 0) + 1
+            current = self._port_map.get(key)
+            if current and current[0] == pid and current[1]:
+                refreshed = (*current[:3], pending[3])
+                self._port_map[key] = refreshed
+                if self._dual.get(key) is current:
+                    self._dual[key] = refreshed
+                return
+            self._set_entry(key, pending)
         app_key, exe_path = self.resolve_pid(pid)
         with self._lock:
             if self._port_map.get(key) is pending:
                 if app_key:
-                    self._port_map[key] = (pid, app_key, exe_path, pending[3])
+                    self._set_entry(key, (pid, app_key, exe_path, pending[3]))
                 else:
-                    del self._port_map[key]
+                    self._set_entry(key)
+                    self._flows.pop(owner, None)
 
     def refresh_from_system(self) -> None:
         """Scan active TCP/UDP sockets via psutil to seed and reconcile port mappings."""
@@ -160,11 +189,13 @@ class PortProcessMapper:
             for key, entry in new_entries.items():
                 if self._port_map.get(key) is before.get(key):
                     if entry[1]:
-                        self._port_map[key] = entry
+                        self._set_entry(key, entry)
                     elif key in before and before[key][0] != entry[0]:
-                        del self._port_map[key]
+                        self._set_entry(key)
             cutoff = time.monotonic() - 20
-            self._port_map = {k: v for k, v in self._port_map.items() if v[3] > cutoff or (k, v[0]) in self._flows}
+            for key, entry in list(self._port_map.items()):
+                if entry[3] <= cutoff and (key, entry[0]) not in self._flows:
+                    self._set_entry(key)
             self._pid_cache = {
                 pid: val for pid, val in self._pid_cache.items() if val[2] > now
             }
@@ -176,7 +207,7 @@ class PortProcessMapper:
             key = (family, protocol, local_port)
             entry = self._port_map.get(key)
             if entry and (key, entry[0]) not in self._flows and time.monotonic() - entry[3] >= 20:
-                del self._port_map[key]
+                self._set_entry(key)
                 entry = None
             if entry is None and family == socket.AF_INET:
                 v6 = (socket.AF_INET6, protocol, local_port)

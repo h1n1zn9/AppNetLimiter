@@ -3,7 +3,7 @@
 Uses WinDivert (via pydivert):
 1. Layer.FLOW (SNIFF | RECV_ONLY): Instant zero-overhead kernel socket -> PID notifications.
 2. Layer.NETWORK:
-   - Passive SNIFF | RECV_ONLY handle when no rules are actively throttling (0% impact on system network).
+   - Passive SNIFF | RECV_ONLY handle throughout monitoring.
    - Active packet shaping handle using Virtual-Time Token Pacing + Bounded Tail-Drop when rules are active.
 """
 
@@ -352,7 +352,7 @@ class VirtualTimePacer:
             self._worker = threading.Thread(target=self._run_loop, name="PacketPacerThread", daemon=True)
             self._worker.start()
 
-    def stop(self, flush_remaining: bool = True) -> None:
+    def stop(self, flush_remaining: bool = True, reset_schedule: bool = True) -> None:
         pending: List[Tuple[float, int, object, str, int, bool]] = []
         with self._cond:
             if not self._running:
@@ -361,10 +361,11 @@ class VirtualTimePacer:
             if flush_remaining:
                 pending = list(self._heap)
             self._heap.clear()
-            self._next_time.clear()
+            if reset_schedule:
+                self._next_time.clear()
             self._cond.notify_all()
         if self._worker is not None:
-            self._worker.join(timeout=1.5)
+            self._worker.join()
             self._worker = None
         pending.sort(key=lambda item: item[:2])
         for _, _, pkt, app_key, byte_len, is_inbound in pending:
@@ -467,6 +468,85 @@ class VirtualTimePacer:
                     pass
 
 
+def _matches(rule, path):
+    if not rule or not rule.enabled:
+        return False
+    if not rule.match_full_path:
+        return True
+    return bool(rule.exe_path and path and os.path.isabs(rule.exe_path) and os.path.isabs(path)
+                and os.path.normcase(os.path.normpath(rule.exe_path)) == os.path.normcase(os.path.normpath(path)))
+
+
+def _port_terms(field, ports):
+    ordered = sorted(ports)
+    i = 0
+    while i < len(ordered):
+        start = i
+        i += 1
+        while i < len(ordered) and ordered[i] == ordered[i - 1] + 1:
+            i += 1
+        if i - start >= 3:
+            yield f"({field} >= {ordered[start]} and {field} <= {ordered[i - 1]})"
+        else:
+            for port in ordered[start:i]:
+                yield f"{field} == {port}"
+
+
+def build_shaping_filter(rules, snapshot, validator=None):
+    """Build from normalized rule map and mapper snapshot, without opening a handle."""
+    ports = collections.defaultdict(set)
+    for (_, proto, port), (_, app, path, _) in snapshot.items():
+        rule = rules.get(app)
+        if proto not in (6, 17) or not _matches(rule, path):
+            continue
+        name = "tcp" if proto == 6 else "udp"
+        if rule.block_all or rule.ul_limit_kbps > 0:
+            ports["outbound", name].add(port)
+        if rule.block_all or rule.dl_limit_kbps > 0:
+            ports["inbound", name].add(port)
+    if not ports:
+        return None
+
+    if validator is None:
+        from pydivert import WinDivert
+        from pydivert.consts import Layer
+
+        def validator(expr):
+            return WinDivert.check_filter(expr, Layer.NETWORK)
+
+    exact = {}
+    costs = collections.Counter()
+    for (direction, name), numbers in ports.items():
+        field = "SrcPort" if direction == "outbound" else "DstPort"
+        terms = " or ".join(_port_terms(f"{name}.{field}", numbers))
+        exact[direction, name] = terms
+        costs[name] += terms.count(name + ".")
+
+    def render(broad):
+        branches = []
+        for direction in ("outbound", "inbound"):
+            terms = [name if name in broad else exact[direction, name]
+                     for name in ("tcp", "udp") if (direction, name) in exact]
+            if terms:
+                branches.append(f"{direction} and ({' or '.join(terms)})")
+        body = branches[0] if len(branches) == 1 else f"({branches[0]} or {branches[1]})"
+        return "!loopback and " + body
+
+    # Try the costliest protocol first, preferring to preserve UDP on ties.
+    names = sorted(costs, key=lambda name: (-costs[name], name))
+    candidates = [(), *((name,) for name in names)]
+    if len(names) == 2:
+        candidates.append(names)
+    for broad in candidates:
+        expr = render(broad)
+        valid = validator(expr)
+        if isinstance(valid, tuple):
+            valid = valid[0]
+        if valid:
+            return expr
+    raise ValueError("WinDivert rejected all shaping filters")
+
+
 class NetworkLimiterEngine:
     """High-level controller orchestrating WinDivert FLOW tracking, monitoring, and packet shaping."""
 
@@ -494,6 +574,11 @@ class NetworkLimiterEngine:
 
         self._scanner_stop = threading.Event()
         self._mode_event = threading.Event()
+        self._reload_lock = threading.Lock()
+        self._deadline = float("inf")
+        self._sniff_active = False
+        self._sniff_handle = None
+        self.mapper.on_change = self._mapping_changed
         self._threads: List[threading.Thread] = []
 
     @property
@@ -502,7 +587,7 @@ class NetworkLimiterEngine:
 
     @property
     def driver_active(self) -> bool:
-        return self._driver_active
+        return self._driver_active and not self._last_error.startswith("WinDivert NETWORK")
 
     @property
     def shaping_active(self) -> bool:
@@ -524,7 +609,7 @@ class NetworkLimiterEngine:
             self._global_enabled = bool(global_enabled)
 
         self._pacer.reset_flow_state()
-        self._mode_event.set()
+        self._schedule_reload()
 
     def _has_active_shaping_rules(self) -> bool:
         with self._rules_lock:
@@ -539,23 +624,16 @@ class NetworkLimiterEngine:
             if not self._global_enabled:
                 return None
             rule = self._rules.get(app_key)
-            if rule is None or not rule.enabled:
-                return None
-            if rule.match_full_path:
-                if not rule.exe_path or not exe_path:
-                    return None
-                if not os.path.isabs(rule.exe_path) or not os.path.isabs(exe_path):
-                    return None
-                if os.path.normcase(os.path.normpath(rule.exe_path)) != os.path.normcase(os.path.normpath(exe_path)):
-                    return None
-            return rule
+            return rule if _matches(rule, exe_path) else None
 
     def start(self) -> bool:
         """Start background socket scanner and (if Administrator) WinDivert kernel handles."""
-        if self._flow_divert is not None:
+        if self._running:
             # NETWORK has its own automatic retry loop.
             return self._driver_active
 
+        if len(self._threads) > 1:  # Join supervisors left by a failed FLOW listener.
+            self.stop()
         if not self._threads:
             self._scanner_stop.clear()
             scanner = threading.Thread(target=self._socket_refresh_loop, name="SocketMapperRefresh", daemon=True)
@@ -587,9 +665,11 @@ class NetworkLimiterEngine:
 
         flow_thread = threading.Thread(target=self._flow_listener_loop, name="WinDivertFlowThread", daemon=True)
         net_thread = threading.Thread(target=self._network_supervisor_loop, name="WinDivertNetSupervisor", daemon=True)
+        shaping = threading.Thread(target=self._shaping_supervisor_loop, name="ShapingSupervisor", daemon=True)
+        shaping.start()
         flow_thread.start()
         net_thread.start()
-        self._threads.extend([flow_thread, net_thread])
+        self._threads.extend([flow_thread, net_thread, shaping])
         return True
 
     def stop(self) -> None:
@@ -600,6 +680,9 @@ class NetworkLimiterEngine:
         self._running = False
         self._mode_event.set()
 
+        sniff = self._sniff_handle
+        if sniff is not None:
+            self._interrupt_recv(sniff)
         # Supervisor owns pacer flush and NETWORK close, including during stop.
         self._shutdown_and_close_handle(self._flow_divert)
         self._flow_divert = None
@@ -610,6 +693,7 @@ class NetworkLimiterEngine:
             if t.is_alive():
                 logger.warning("Thread still running after 3s: %s", t.name)
         self._threads.clear()
+        self.mapper.clear_flows()
         self._driver_active = False
 
     @staticmethod
@@ -703,8 +787,11 @@ class NetworkLimiterEngine:
         w = self._flow_divert
         if w is None:
             return
-        while self._running and w.is_open:
+        failures = 0
+        while self._running:
             try:
+                if not w.is_open:
+                    raise OSError("FLOW closed")
                 pkt = w.recv()
                 flow = pkt.wd_addr.u.Flow
                 event = getattr(pkt.event, "value", pkt.event)
@@ -714,11 +801,12 @@ class NetworkLimiterEngine:
                 remote = getattr(flow, "RemoteAddr", None)
                 addr = getattr(flow, "remote_addr", "") or getattr(flow, "dst_addr", "")
                 if remote is not None:
-                    addr = remote if isinstance(remote, str) else bytes(remote).hex()
+                    addr = remote if isinstance(remote, str) else (bytes(remote).hex() if any(remote) else "")
                 port = getattr(flow, "RemotePort", 0) or getattr(flow, "remote_port", 0) or getattr(flow, "dst_port", 0)
                 for attr in ("remote", "dst"):
                     try:
-                        addr = addr or getattr(pkt, attr + "_addr", "")
+                        if remote is None:
+                            addr = addr or getattr(pkt, attr + "_addr", "")
                         port = port or getattr(pkt, attr + "_port", 0)
                     except (AttributeError, ValueError, IndexError, TypeError):
                         continue
@@ -731,76 +819,154 @@ class NetworkLimiterEngine:
                     deleted=deleted,
                     family=socket.AF_INET6 if getattr(pkt.wd_addr, "IPv6", False) else socket.AF_INET,
                 )
-            except OSError:
+                failures = 0
+            except Exception as exc:
                 if not self._running:
-                    break
-                time.sleep(0.05)
-            except Exception:
-                if not self._running:
-                    break
-                time.sleep(0.05)
+                    return
+                failures += 1
+                if failures < 3:
+                    self._scanner_stop.wait(0.05 * failures)
+                    continue
+                self._last_error = f"WinDivert FLOW: {exc}"
+                self._running = self._driver_active = False
+                self._mode_event.set()
+                sniff = self._sniff_handle
+                if sniff:
+                    self._interrupt_recv(sniff)
+                self._shutdown_and_close_handle(w)
+                self._flow_divert = None
+                return
 
-    def _network_supervisor_loop(self) -> None:
-        """Dynamically switch between zero-impact SNIFF mode and active DIVERT shaping mode."""
+    def _schedule_reload(self, delay=0):
+        with self._reload_lock:
+            due = time.monotonic() + delay
+            if due < self._deadline:
+                self._deadline = due
+                self._mode_event.set()
+
+    def _mapping_changed(self, old, new):
+        for entry, added in ((new, True), (old, False)):
+            if entry and entry[1]:
+                rule = self._match_rule(entry[1], entry[2])
+                if rule and rule.has_active_constraint:
+                    self._schedule_reload((0 if rule.block_all else 0.04) if added else 1.75)
+                    return
+
+    def _desired_filter(self):
+        if not self._has_active_shaping_rules():
+            return None
+        with self._rules_lock:
+            rules = self._rules.copy()
+        return build_shaping_filter(rules, self.mapper.snapshot())
+
+    def _network_supervisor_loop(self):
+        import pydivert
+        from pydivert.consts import Flag, Layer
+
+        while self._running:
+            w = None
+            try:
+                w = pydivert.WinDivert("!loopback and (tcp or udp)", layer=Layer.NETWORK,
+                                       priority=-100, flags=Flag.SNIFF | Flag.RECV_ONLY)
+                w.open()
+                self._sniff_handle = w
+                self._sniff_active = True
+                if self._last_error.startswith("WinDivert SNIFF"):
+                    self._last_error = ""
+                self._run_sniff_recv_loop(w)
+                if self._running:
+                    raise OSError("receive stopped")
+            except Exception as exc:
+                if self._running:
+                    self._last_error = f"WinDivert SNIFF: {exc}"
+            finally:
+                self._sniff_active = False
+                self._sniff_handle = None
+                self._shutdown_and_close_handle(w)
+            if self._running:
+                time.sleep(0.25)
+
+    def _shaping_supervisor_loop(self):
         import pydivert
         from pydivert.consts import Flag, Layer, Param
 
-        net_filter = "!loopback and (tcp or udp)"
+        # Only this thread opens/closes B. The receiver drains the kernel queue
+        # after RECV shutdown, then the pacer drains while SEND is still live.
+        worker = None
+        current = None
 
-        while self._running:
-            want_shaping = self._has_active_shaping_rules()
-            flags = Flag.DEFAULT if want_shaping else (Flag.SNIFF | Flag.RECV_ONLY)
+        ended = threading.Event()
 
-            w = None
-            watcher = None
+        def receive(handle):
             try:
-                w = pydivert.WinDivert(net_filter, layer=Layer.NETWORK, priority=0, flags=flags)
-                w.open()
-                try:
-                    w.set_param(Param.QUEUE_LEN, 4096)
-                    w.set_param(Param.QUEUE_SIZE, 8388608)  # 8 MB kernel queue
-                except Exception:
-                    pass
-
-                if not self._running:
-                    break
-                self._driver_active = True
-                self._last_error = ""
-                if want_shaping:
-                    self._pacer.start()
-                self._active_net_divert = w
-                self._shaping_active = want_shaping
-                self._mode_event.clear()
-
-                # Watcher helper wakes recv() if mode needs to flip between SNIFF and DEFAULT
-                watcher = threading.Thread(
-                    target=self._watch_mode_transition,
-                    args=(w, want_shaping),
-                    daemon=True,
-                )
-                watcher.start()
-
-                if want_shaping:
-                    self._run_shaping_recv_loop(w)
-                else:
-                    self._run_sniff_recv_loop(w)
-
-            except Exception as exc:
-                if self._running:
-                    self._last_error = f"WinDivert NETWORK: {exc}"
-                    self._driver_active = False
-                    logger.warning("Network loop error: %s", exc)
-                    time.sleep(0.25)
+                self._run_shaping_recv_loop(handle)
             finally:
-                if want_shaping:
-                    self._pacer.stop(flush_remaining=True)
-                if self._active_net_divert is w:
-                    self._active_net_divert = None
-                if watcher is not None and watcher.ident is not None:
-                    self._mode_event.set()
-                    watcher.join()
-                self._shutdown_and_close_handle(w)
-                self._shaping_active = False
+                ended.set()
+                self._schedule_reload()
+
+        def close_current():
+            nonlocal worker, current
+            handle = self._active_net_divert
+            if worker and worker.ident is not None:
+                if worker.is_alive():
+                    self._interrupt_recv(handle)
+                worker.join()
+            self._pacer.stop(flush_remaining=True, reset_schedule=False)
+            self._active_net_divert = None
+            self._shaping_active = False
+            self._shutdown_and_close_handle(handle)
+            worker = current = None
+
+        self._schedule_reload()
+        try:
+            while self._running:
+                with self._reload_lock:
+                    self._mode_event.clear()
+                    delay = self._deadline - time.monotonic()
+                    if delay <= 0:
+                        self._deadline = float("inf")
+                if delay > 0:
+                    if self._running:
+                        self._mode_event.wait(None if delay == float("inf") else delay)
+                    continue
+                try:
+                    desired = self._desired_filter()
+                    if worker and ended.is_set():
+                        raise OSError("receive stopped")
+                    if not desired and self._last_error.startswith("WinDivert NETWORK"):
+                        self._last_error = ""
+                    if desired == current:
+                        continue
+                    if current:
+                        close_current()
+                    if not desired or not self._running:
+                        continue
+                    w = pydivert.WinDivert(desired, layer=Layer.NETWORK, priority=0, flags=Flag.DEFAULT)
+                    self._active_net_divert = w
+                    w.open()
+                    try:
+                        w.set_param(Param.QUEUE_LEN, 4096)
+                        w.set_param(Param.QUEUE_SIZE, 8388608)
+                    except OSError:
+                        pass
+                    self._pacer.start()
+                    current = desired
+                    self._shaping_active = True
+                    if self._last_error.startswith("WinDivert NETWORK"):
+                        self._last_error = ""
+                    ended.clear()
+                    worker = threading.Thread(target=receive, args=(w,), daemon=True)
+                    worker.start()
+                except Exception as exc:
+                    close_current()
+                    if self._running:
+                        self._last_error = f"WinDivert NETWORK: {exc}"
+                        self._scanner_stop.wait(0.25)
+                        self._schedule_reload()
+        finally:
+            if self._active_net_divert:
+                close_current()
+            self._pacer.reset_flow_state()
 
     @staticmethod
     def _interrupt_recv(handle):
@@ -810,16 +976,6 @@ class NetworkLimiterEngine:
             windivert_dll.WinDivertShutdown(handle._handle, 1)
         except Exception:
             handle.close()
-
-    def _watch_mode_transition(self, handle_obj, current_shaping: bool) -> None:
-        while self._active_net_divert is handle_obj and handle_obj.is_open:
-            self._mode_event.wait(timeout=0.2)
-            self._mode_event.clear()
-            if self._active_net_divert is not handle_obj:
-                return
-            if not self._running or self._has_active_shaping_rules() != current_shaping:
-                self._interrupt_recv(handle_obj)
-                return
 
     def _run_sniff_recv_loop(self, w) -> None:
         """Passive monitoring mode: packets are NOT diverted, zero latency impact."""
@@ -836,7 +992,7 @@ class NetworkLimiterEngine:
 
     def _run_shaping_recv_loop(self, w) -> None:
         """Active packet shaping mode: throttles matched apps and immediately forwards everything else."""
-        while self._running and w.is_open:
+        while w.is_open:
             try:
                 pkt = w.recv()
             except OSError:
@@ -871,4 +1027,5 @@ class NetworkLimiterEngine:
                 w.send(packet, recalculate_checksum=False)
             except OSError:
                 return
-        self.stats.record_packet(app_key, byte_len, is_inbound)
+        if not self._sniff_active:
+            self.stats.record_packet(app_key, byte_len, is_inbound)

@@ -343,7 +343,8 @@ def is_deskband_registered(require_machine: bool = False) -> bool:
                 if winreg.QueryValueEx(version, "CodeBase")[0].lower() != expected.lower():
                     continue
             with winreg.OpenKey(hive, os.path.dirname(ver_path), 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as server:
-                return winreg.QueryValueEx(server, "CodeBase")[0].lower() == expected.lower()
+                if winreg.QueryValueEx(server, "CodeBase")[0].lower() == expected.lower():
+                    return True
         except OSError:
             continue
     return False

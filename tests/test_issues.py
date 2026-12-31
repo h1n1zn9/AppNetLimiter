@@ -221,6 +221,10 @@ class IssueTests(unittest.TestCase):
         foreach ($scale in 1.25,1.5,2.0) {
             if ($type.GetMethod('Pixels',$flags).Invoke($null,@(136,[single]$scale)) -ne 136*$scale) {throw 'dpi'}
         }
+        $band = $type.Assembly.GetType('AppNetLimiterDeskBand.DeskBand')
+        $il = $band.GetMethod('GetBandInfo').GetMethodBody().GetILAsByteArray()
+        $token = [BitConverter]::GetBytes($type.GetMethod('Pixels',$flags).MetadataToken)
+        if ([regex]::Matches([BitConverter]::ToString($il), [BitConverter]::ToString($token)).Count -lt 4) {throw 'actual dpi'}
         $valid = $type.GetMethod('ValidLauncher',$flags)
         foreach ($file in 'AppNetLimiter.exe','other.exe','AppNetLimiter.cmd') {
             if ($valid.Invoke($null,@([string](Join-Path $env:TEST_DIR $file))) -ne ($file -eq 'AppNetLimiter.exe')) {throw $file}
@@ -229,3 +233,100 @@ class IssueTests(unittest.TestCase):
         subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], check=True,
                        env=dict(os.environ, TEST_DLL=str(ROOT / "deskband/AppNetLimiterDeskBand.dll"),
                                 TEST_DIR=str(self.folder)))
+
+    def test_stale_user_server_allows_machine(self):
+        with (patch.object(desk, "winreg") as reg,
+              patch.dict(os.environ, ProgramFiles="C:/Programs", LOCALAPPDATA="C:/Local")):
+            user, machine = [(f"file:///C:/{base}/AppNetLimiter/DeskBand/AppNetLimiterDeskBand.dll", 1)
+                             for base in ("Local", "Programs")]
+            reg.QueryValueEx.side_effect = [user, ("stale", 1), machine, machine]
+            self.assertTrue(desk.is_deskband_registered())
+
+    def test_filter_precision_and_overflow(self):
+        rule = AppRule("a", "A", ul_limit_kbps=1)
+        ports = {(2, 6, n): (8, "a", "", 0) for n in [10, 11, 12, 14, 15]}
+        ports[2, 17, 53] = (9, "b", "", 0)
+        rules = {"a": rule}
+        build = engine.build_shaping_filter
+        self.assertIsNone(build(rules, {}))
+        self.assertEqual(build(rules, ports, lambda _: True),
+                         "!loopback and outbound and ((tcp.SrcPort >= 10 and tcp.SrcPort <= 12)"
+                         " or tcp.SrcPort == 14 or tcp.SrcPort == 15)")
+        rules["b"] = AppRule("b", "B", dl_limit_kbps=5)
+        self.assertEqual(build(rules, ports, lambda x: "tcp." not in x),
+                         "!loopback and (outbound and (tcp) or inbound and (udp.DstPort == 53))")
+        self.assertIn("tcp.SrcPort", build(rules, ports, lambda x: "udp." not in x))
+        rule.block_all = rules["b"].block_all = True
+        self.assertEqual(build(rules, ports, lambda x: "." not in x),
+                         "!loopback and (outbound and (tcp or udp) or inbound and (tcp or udp))")
+        rule.enabled = rules["b"].enabled = False
+        self.assertIsNone(build(rules, ports))
+
+    def test_target_notifications_and_duplicate_endpoint(self):
+        e = engine.NetworkLimiterEngine()
+        e.sync_rules([AppRule("a", "A", ul_limit_kbps=1)], True)
+        e._schedule_reload = Mock()
+        m = e.mapper
+        m.resolve_pid = Mock(side_effect=[("b.exe", ""), ("a.exe", ""), ("", "")])
+        m.register_flow_event(6, 10, 10)
+        m.register_flow_event(6, 10, 10, True)
+        e._schedule_reload.assert_not_called()
+        for _ in range(2):
+            m.register_flow_event(17, 11, 11, remote_port=53)
+        m.register_flow_event(17, 11, 11, True, remote_port=53)
+        self.assertEqual(m.lookup(17, 11)[0], "a.exe")
+        self.assertEqual(m.resolve_pid.call_count, 2)
+        e._schedule_reload.assert_called_once_with(0.04)
+        m.register_flow_event(17, 11, 11, True, remote_port=53)
+        e._schedule_reload.assert_called_with(1.75)
+        m.register_flow_event(17, 11, 12)
+        self.assertFalse(m._flows)
+
+    def test_zero_remote_and_flow_failure(self):
+        e = engine.NetworkLimiterEngine()
+        e._driver_active = e._running = True
+        w = e._flow_divert = Mock(is_open=True)
+        flow = NS(RemoteAddr=(ctypes.c_uint32 * 4)(), LocalPort=123, ProcessId=9, Protocol=17)
+        w.recv.side_effect = [NS(event=1, wd_addr=NS(u=NS(Flow=flow))), *[OSError("offline")] * 3]
+        e.mapper.register_flow_event = Mock()
+        with patch.dict(sys.modules, pydivert=Mock()):
+            e._flow_listener_loop()
+        self.assertEqual(e.mapper.register_flow_event.call_args.kwargs["remote_addr"], "")
+        self.assertFalse(e.driver_active)
+        self.assertIsNone(e._flow_divert)
+        self.assertIn("offline", e.last_error)
+        w.close.assert_called_once()
+
+    def test_sniff_fallback(self):
+        e = engine.NetworkLimiterEngine()
+        e._active_net_divert = Mock(is_open=True)
+        for active in (True, False):
+            e._sniff_active = active
+            e._inject_and_record(None, "x", 10, False)
+        self.assertEqual(e.stats.get_snapshot()[2]["x"].total_ul_bytes, 10)
+
+    def test_native_filter_compiler_without_driver(self):
+        rules = {"a": AppRule("a", "A", ul_limit_kbps=1)}
+        ports = {(2, 6, n): (8, "a", "", 0) for n in range(1, 1001, 2)}
+        build = engine.build_shaping_filter
+        self.assertEqual(build(rules, ports), "!loopback and outbound and (tcp)")
+        ports[2, 17, 53] = (8, "a", "", 0)
+        self.assertEqual(build(rules, ports), "!loopback and outbound and (tcp or udp.SrcPort == 53)")
+        ports.update({(2, 17, n): (8, "a", "", 0) for n in range(1, 1001, 2)})
+        self.assertEqual(build(rules, ports), "!loopback and outbound and (tcp or udp)")
+
+    def test_scan_notifies_only_on_identity_change(self):
+        e = engine.NetworkLimiterEngine()
+        e.sync_rules([AppRule("a", "A", block_all=True)], True)
+        e._schedule_reload = Mock()
+        m = e.mapper
+        m.resolve_pid = lambda pid: ("a.exe" if pid == 20 else "other.exe", "")
+        conn = NS(pid=20, family=socket.AF_INET, type=socket.SOCK_STREAM, laddr=NS(port=123))
+        with patch("process_scanner.psutil.net_connections", return_value=[conn]):
+            m.refresh_from_system()
+            m.refresh_from_system()
+            e._schedule_reload.assert_called_once_with(0)
+            conn.pid = 30
+            m.refresh_from_system()
+            e._schedule_reload.assert_called_with(1.75)
+            self.assertIsNone(e._desired_filter())
